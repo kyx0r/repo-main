@@ -19,7 +19,7 @@ done
 # musl: drop glibc-internal __locale_struct printers; __ptrace_request is glibc-only
 awk '/^inline static std::ostream&$/{h=$0; getline; if($0 ~ /const __locale_struct& v\)/){skip=1; next} print h} skip{if($0=="}")skip=0; next} {print}' \
     source/lib/rocprofiler-sdk/hip/details/ostream.hpp > o.tmp && mv o.tmp source/lib/rocprofiler-sdk/hip/details/ostream.hpp
-find source/lib/rocprofiler-sdk-rocattach -name "*.[ch]pp" | xargs sed -i "s/__ptrace_request/int/g"
+find source/lib/rocprofiler-sdk-rocattach -name "*.[ch]pp" -exec sed -i "s/__ptrace_request/int/g" {} +
 # musl: limits.h defines PAGE_SIZE as a macro
 sed -i "s/^const ELFIO::Elf_Xword PAGE_SIZE = /#undef PAGE_SIZE\n&/" source/lib/common/elf_utils.cpp
 
