@@ -1,4 +1,37 @@
-# Validation record: ROCm 7.2.4 HIP compute and Strata on KISS/musl
+# Validation records: ROCm on KISS/musl
+
+## ROCm 10.2 end-to-end upgrade: PASS (2026-11-29)
+
+All 35 ROCm packages (`10.2 1`) rebuilt from the `therock-10.2` monorepo
+sources on the live host (`x86_64-pc-linux-musl`, GCC 16.2.0, CMake 4.5,
+Python 3.15.2), AMD LLVM 24.0git, GPU `gfx1100` (RX 7900 XTX). Added:
+`hipfile` (new 10.2 component, required by pytorch 2.15), `libmnl`, `libnl`
+(amdsmi dependencies). `rocm-ld-path` now derives the site-packages directory
+from the live Python (`/etc/ld-musl-x86_64.path` ends in
+`/usr/lib/python3.15/site-packages/torch/lib`), fixing bare-soname dlopen of
+`libcaffe2_nvrtc.so`.
+
+Validation on the installed 10.2 tree:
+
+* `/usr/share/doc/rocm/smoke-test` full pass: compiler-rt 65536-pattern
+  `_Float16`/`__bf16` ABI check (after the `COMPILER_RT_HAS_BFLOAT16`
+  calling-convention fix), rocminfo, HIP kernel, HIPRTC/COMGR JIT, and
+  hipBLAS/rocBLAS SGEMM.
+* pytorch 2.15.0 (`2.15.0 1`, Python 3.15) and torchaudio 2.11.0 rebuilt;
+  `torch.randn(..., device='cuda')` matmul runs on `gfx1100`
+  (`torch.version.hip` 7.17.0); `import torchaudio` OK.
+* Tensile (rocBLAS), hipBLASLt, hipSPARSE, hipSOLVER, hipFFT, MIOpen
+  (with AI kernel tuning), RCCL 2.32.3 (ROCTX on), hipfile, hipify-perl and
+  the full rocprofiler-sdk chain built and installed with `KISS_PROMPT=0`.
+* The long-running `strata --serve` host restarted on the 10.2 libraries
+  (same sonames; no relink needed) and served normally.
+* `kiss l` shows no package left below `10.2`; nothing links `gcompat` or
+  glibc.
+
+Per-package build logs and chain scripts are on the validation host under
+`/root/kiss/mig-10.2` (`run.sh`, `build-*.log`, `smoke.log`).
+
+## ROCm 7.2.4 (historical record, 2026-11)
 
 ## Scope and environment
 
