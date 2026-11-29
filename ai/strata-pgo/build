@@ -1,0 +1,533 @@
+#!/bin/sh -e
+
+# strata-pgo: two-pass PGO build tuned by running the real UD-IQ4_XS load
+# script.  Clang's normal profile runtime is not shipped in this ROCm install,
+# so when -fprofile-generate cannot link, fall back to perf + llvm-profgen
+# sample PGO.  Both passes build only the engine targets installed by strata;
+# upstream has no install rules.
+
+export DESTDIR="$1"
+
+prefix=${KISS_ROCM_PREFIX:-/usr/lib/rocm}
+export ROCM_PATH="$prefix"
+export HIP_PATH="$prefix"
+export HIP_PLATFORM=amd
+export HIP_CLANG_PATH="$prefix/llvm/bin"
+export PATH="$prefix/llvm/bin:$prefix/bin:$PATH"
+
+build_dir="$PWD/build"
+profile_dir="$PWD/pgo-data"
+
+# perf output paths: used inside the training subshell and after it exits.
+perf_data="$profile_dir/perf.data"
+perf_script="$profile_dir/perf.script"
+
+model_dir=${STRATA_PGO_MODEL_DIR:-/root/progs/llama/UD-IQ4_XS}
+load_script=${STRATA_PGO_LOAD_SCRIPT:-$model_dir/load-strata.sh}
+host=${STRATA_PGO_HOST:-127.0.0.1}
+port=${STRATA_PGO_PORT:-8080}
+start_timeout=${STRATA_PGO_START_TIMEOUT:-7200}
+request_timeout=${STRATA_PGO_REQUEST_TIMEOUT:-7200}
+sample_timeout=${STRATA_PGO_SAMPLE_TIMEOUT:-$((request_timeout + 60))}
+stop_timeout=${STRATA_PGO_STOP_TIMEOUT:-300}
+max_tokens=${STRATA_PGO_MAX_TOKENS:-64}
+prompt=${STRATA_PGO_PROMPT:-Explain how speculative decoding verifies draft tokens, with a short example.}
+mode=${STRATA_PGO_MODE:-auto}
+
+rm -rf "$build_dir" "$profile_dir"
+mkdir -p "$profile_dir"
+
+find_tool() {
+    _want=$1
+    shift
+    for _try in "$@"; do
+        if [ -n "$_try" ] && [ -x "$_try" ]; then
+            printf '%s\n' "$_try"
+            return 0
+        fi
+    done
+    _have=$(command -v "$_want" 2>/dev/null || :)
+    if [ -n "$_have" ]; then
+        printf '%s\n' "$_have"
+        return 0
+    fi
+    return 1
+}
+
+profdata=$(find_tool llvm-profdata "$prefix/llvm/bin/llvm-profdata" /usr/bin/llvm-profdata || :)
+profgen=$(find_tool llvm-profgen "$prefix/llvm/bin/llvm-profgen" /usr/bin/llvm-profgen || :)
+clang="$prefix/llvm/bin/clang"
+clangxx="$prefix/llvm/bin/clang++"
+
+patch -p1 < strata-0.1.45-hip-fixes.patch
+patch -p1 < musl-execinfo.patch
+patch -p1 < done-line-prompt-speed.patch
+patch -p1 < inkling-done-reused.patch
+patch -p1 < inkling-long-period-loop.patch
+
+can_llvm=0
+if [ -n "$clang" ] && [ -x "$clang" ]; then
+    tmp=$(mktemp -d)
+    printf 'int main(void) { return 0; }\n' > "$tmp/pgo-link.c"
+    if "$clang" -fprofile-generate -o "$tmp/pgo-link" "$tmp/pgo-link.c" >/dev/null 2>&1; then
+        can_llvm=1
+    fi
+    rm -rf "$tmp"
+fi
+# -Wno-profile-inconclusive was renamed upstream (clang 24 does not know it), and an
+# unknown -Wno-* option makes every translation unit warn, so only pass it when
+# the compiler actually accepts it.
+pgo_warn_flag=''
+if [ -n "$clang" ] && [ -x "$clang" ]; then
+    tmp=$(mktemp -d)
+    echo 'int main(void) { return 0; }' > "$tmp/warn.c"
+    if "$clang" -Wno-profile-inconclusive -c -o "$tmp/warn.o" "$tmp/warn.c" 2>"$tmp/warn.log" && [ ! -s "$tmp/warn.log" ]; then
+        pgo_warn_flag='-Wno-profile-inconclusive'
+    fi
+    rm -rf "$tmp"
+fi
+
+case "$mode" in
+    auto|llvm|perf)
+        ;;
+    *)
+        echo "PGO: unknown STRATA_PGO_MODE=$mode (expected auto, llvm, or perf)" >&2
+        exit 1
+        ;;
+esac
+
+if [ "$mode" = auto ]; then
+    if [ "$can_llvm" = 1 ] && [ -n "$profdata" ]; then
+        mode=llvm
+    elif command -v perf >/dev/null 2>&1 && [ -n "$profgen" ]; then
+        mode=perf
+    else
+        echo 'PGO: no usable PGO mode: clang profile runtime is missing and perf/llvm-profgen are unavailable' >&2
+        exit 1
+    fi
+fi
+
+if [ "$mode" = llvm ]; then
+    [ "$can_llvm" = 1 ] || {
+        echo 'PGO: forced llvm mode, but clang cannot link libclang_rt.profile' >&2
+        echo 'PGO: install the clang profile runtime or use STRATA_PGO_MODE=perf' >&2
+        exit 1
+    }
+    [ -n "$profdata" ] || {
+        echo 'PGO: forced llvm mode, but llvm-profdata was not found' >&2
+        exit 1
+    }
+fi
+
+if [ "$mode" = perf ]; then
+    command -v perf >/dev/null 2>&1 || { echo 'PGO: perf is required for perf mode' >&2; exit 1; }
+    [ -n "$profgen" ] || { echo 'PGO: llvm-profgen is required for perf mode' >&2; exit 1; }
+    # Sanity-check perf before anything long starts.  perf is not a packaged
+    # binary on this box, so it rots silently whenever a perl/python soname it
+    # was linked against disappears (exec then fails at relocation time and
+    # "perf recording could not be started" only shows up after the training
+    # server has loaded the model).  Record one second of a throwaway child and
+    # make sure a readable perf.data comes out of it.
+    perf_probe=$(mktemp -d)
+    # Bail when perf exits non-zero *or* wrote no data at all.
+    if ! perf record -e cycles -F 99 -o "$perf_probe/probe.data" -- sleep 1 \
+            >"$perf_probe/probe.log" 2>&1 || [ ! -s "$perf_probe/probe.data" ]; then
+        echo 'PGO: perf cannot record; fix perf before building (nothing built yet)' >&2
+        echo "PGO: perf=$(command -v perf 2>/dev/null || echo none) probe dir $perf_probe" >&2
+        sed 's/^/PGO: perf: /' "$perf_probe/probe.log" | head -12 >&2
+        rm -rf "$perf_probe"
+        exit 1
+    fi
+    # llvm-profgen is fed by "perf script", so replaying must work as well.
+    if ! perf script -i "$perf_probe/probe.data" >/dev/null 2>&1; then
+        echo 'PGO: perf cannot replay its own recording (perf script failed)' >&2
+        echo 'PGO: fix perf before building (nothing built yet)' >&2
+        rm -rf "$perf_probe"
+        exit 1
+    fi
+    # LBR branch stacks are CPU/kernel specific: this box rejects cycles:H with
+    # "doesn't support branch stack sampling", so detect that here instead of
+    # letting the sampling pass discover it after the 7200s model load.
+    if perf record -e cycles -F 99 --call-graph lbr -o "$perf_probe/lbr.data" -- sleep 1 \
+            >"$perf_probe/lbr.log" 2>&1 && [ -s "$perf_probe/lbr.data" ]; then
+        perf_cg=lbr
+    else
+        perf_cg=fp
+        echo 'PGO: no LBR branch-stack support here; sampling will use -g frame pointers' >&2
+    fi
+    rm -rf "$perf_probe"
+fi
+
+echo "PGO: mode=$mode; training from $load_script; server=http://$host:$port" >&2
+
+configure_pass() {
+    _pass=$1
+    _compile=''
+    _link=''
+    case "$_pass" in
+        generate)
+            if [ "$mode" = llvm ]; then
+                _compile='-fprofile-generate -fprofile-update=atomic'
+                _link='-fprofile-generate'
+            else
+                # Sample PGO needs line tables and stable frame pointers for the
+                # first pass.  Clang instrumentation is not enabled in this mode because
+                # libclang_rt.profile.a is often absent from the ROCm clang build.
+                _compile='-gline-tables-only -fno-omit-frame-pointer'
+            fi
+            ;;
+        use)
+            if [ "$mode" = llvm ]; then
+                _compile="-fprofile-use=$profile_dir/merged.profdata $pgo_warn_flag"
+                _link="-fprofile-use=$profile_dir/merged.profdata"
+            else
+                _compile="-fprofile-sample-use=$profile_dir/sample.profdata $pgo_warn_flag"
+            fi
+            ;;
+        *)
+            echo "PGO: internal configure pass error: $_pass" >&2
+            exit 1
+            ;;
+    esac
+
+    # Clang PGO has to stay on the host languages.  HIP translation units are
+    # compiled for amdgcn as well, and this ROCm clang ships no device-side PGO
+    # runtime: there is no libclang_rt.profile_rocm.a in the clang resource dir
+    # (which is what clang/lib/Driver/ToolChains/Linux.cpp would link) and no
+    # amdgcn build of InstrProfilingPlatformGPU.c.  Instrumenting the device
+    # module therefore leaves __llvm_profile_instrument_gpu and
+    # __llvm_profile_sampling_gpu undefined at the amdgcn-link step.  The
+    # perf-mode flags (-g, -fprofile-sample-use) do not touch the device path.
+    _hip_compile=$_compile
+    if [ "$mode" = llvm ]; then
+        _hip_compile=''
+    fi
+
+    _c_flags="${CFLAGS:+$CFLAGS }$_compile"
+    _cxx_flags="${CXXFLAGS:+$CXXFLAGS }$_compile"
+    _hip_flags="${CXXFLAGS:+$CXXFLAGS }$_hip_compile"
+    _link_flags="${LDFLAGS:+$LDFLAGS }$_link"
+    archs=${KISS_ROCM_ARCHS:-gfx1100}
+
+    cmake -S engine -B "$build_dir" -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/usr \
+        -DCMAKE_PREFIX_PATH="$prefix;$prefix/llvm" \
+        -DCMAKE_C_COMPILER="$clang" \
+        -DCMAKE_CXX_COMPILER="$clangxx" \
+        -DCMAKE_HIP_COMPILER="$clangxx" \
+        -DCMAKE_HIP_COMPILER_ROCM_ROOT="$prefix" \
+        -DCMAKE_HIP_ARCHITECTURES="$archs" \
+        -DGPU_TARGETS="$archs" \
+        -DCMAKE_INSTALL_RPATH="$prefix/lib;$prefix/llvm/lib" \
+        -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+        -DCMAKE_REQUIRE_FIND_PACKAGE_hipblaslt=ON \
+        -DFETCHCONTENT_FULLY_DISCONNECTED=ON \
+        -DSTRATA_NATIVE_EXPERTS=ON \
+        -DSTRATA_ENABLE_CUDA=OFF \
+        -DSTRATA_ENABLE_HIP=ON \
+        -DSTRATA_HIP_GFX906="${KISS_STRATA_GFX906:-OFF}" \
+        -DSTRATA_PORTABLE="${KISS_STRATA_PORTABLE:-OFF}" \
+        -DSTRATA_BUILD_TESTS=OFF \
+        -DCMAKE_C_FLAGS="$_c_flags" \
+        -DCMAKE_CXX_FLAGS="$_cxx_flags" \
+        -DCMAKE_HIP_FLAGS="$_hip_flags" \
+        -DCMAKE_EXE_LINKER_FLAGS="$_link_flags" \
+        -DCMAKE_SHARED_LINKER_FLAGS="$_link_flags"
+}
+
+cmake_targets='strata strata-plan strata-gguf strata-dequant strata-device strata-inkling'
+
+# cmake wants one --target argument per binary, so the list has to expand into
+# separate words.  The /bin/sh used here has no arrays, so the names are split
+# into the positional parameters and then passed fully quoted; that keeps
+# SC2086 quiet without collapsing the list into a single target.
+build_targets() {
+    set --
+    # shellcheck disable=SC2086  # deliberate word split of the target list
+    for _target in $cmake_targets; do
+        set -- "$@" "$_target"
+    done
+    cmake --build "$build_dir" --target "$@"
+}
+
+find_engine_pid() {
+    _parent=$1
+    _want=$2
+    _fallback=''
+    _pidpath=''
+    for _pidpath in /proc/[0-9]*; do
+        [ -r "$_pidpath/stat" ] || continue
+        _pid=${_pidpath#/proc/}
+        _ppid=$(sed 's/.*)//' "$_pidpath/stat" 2>/dev/null | awk '{print $2}')
+        [ "$_ppid" = "$_parent" ] || continue
+        _exe=$(readlink -f "$_pidpath/exe" 2>/dev/null || :)
+        if [ "$_exe" = "$_want" ]; then
+            printf '%s\n' "$_pid"
+            return 0
+        fi
+        case "$_exe" in
+            */strata)
+                [ -n "$_fallback" ] || _fallback=$_pid
+                ;;
+        esac
+    done
+    [ -n "$_fallback" ] || return 1
+    printf '%s\n' "$_fallback"
+}
+
+# Fail fast, before the slow instrumented build: training needs an idle
+# $host:$port and an executable load script.  The port is checked again
+# after the build, right before the training server is started.
+[ -x "$load_script" ] || {
+    echo "PGO: missing executable $load_script (set STRATA_PGO_MODEL_DIR / STRATA_PGO_LOAD_SCRIPT)" >&2
+    exit 1
+}
+if curl -fsS --max-time 2 "http://$host:$port/health" >/dev/null 2>&1; then
+    echo "PGO: Strata is already answering on http://$host:$port; stop the existing server first" >&2
+    echo "PGO: (or set STRATA_PGO_PORT to train against a second port)" >&2
+    exit 1
+fi
+
+configure_pass generate
+build_targets
+
+[ -x "$build_dir/strata" ] || { echo 'PGO: missing built strata binary' >&2; exit 1; }
+[ -d "$PWD/terminal/serve" ] || { echo 'PGO: missing source terminal/serve directory' >&2; exit 1; }
+engine_version=$(grep -a -o "engine=[0-9.]*" "$build_dir/strata" 2>/dev/null | head -n 1 | cut -d= -f2)
+[ -n "$engine_version" ] || engine_version=0.1.70
+printf '{"version":"%s"}
+' "$engine_version" > "$build_dir/BUILD.json"
+
+if curl -fsS --max-time 2 "http://$host:$port/health" >/dev/null 2>&1; then
+    echo "PGO: Strata is already answering on http://$host:$port; stop the existing server first" >&2
+    echo "PGO: (or set STRATA_PGO_PORT to train against a second port)" >&2
+    exit 1
+fi
+
+(
+    export STRATA_DIR="$PWD/terminal"
+    export STRATA_BIN="$build_dir/strata"
+    export STRATA_PYTHON="${STRATA_PYTHON:-/usr/bin/python3}"
+    export PATH_BIN="$build_dir/strata"
+    export HOST="$host"
+    export PORT="$port"
+    export LD_LIBRARY_PATH="$prefix/lib:$prefix/llvm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    if [ "$mode" = llvm ]; then
+        export LLVM_PROFILE_FILE="$profile_dir/strata-%p-%m.profraw"
+    fi
+
+    echo "PGO: starting server; waiting up to ${start_timeout}s for model load (log: $profile_dir/server.log)" >&2
+    setsid "$load_script" --host "$host" --port "$port" > "$profile_dir/server.log" 2>&1 &
+    server=$!
+    perf_pid=''
+    group_cleanup_done=0
+
+    wait_for_pid() {
+        _pid=$1
+        _limit=$2
+        _n=0
+        while kill -0 "$_pid" 2>/dev/null && [ "$_n" -lt "$_limit" ]; do
+            sleep 1
+            _n=$((_n + 1))
+        done
+    }
+
+    stop_perf() {
+        if [ -n "$perf_pid" ]; then
+            echo 'PGO: stopping perf sampler' >&2
+            kill -TERM "$perf_pid" 2>/dev/null || :
+            wait_for_pid "$perf_pid" 30
+            if kill -0 "$perf_pid" 2>/dev/null; then
+                kill -KILL "$perf_pid" 2>/dev/null || :
+                wait "$perf_pid" 2>/dev/null || :
+            fi
+            perf_pid=''
+        fi
+    }
+
+    stop_server() {
+        echo 'PGO: stopping training server' >&2
+        # Ask only the server PID to stop first.  Strata's SIGTERM handler sends
+        # QUIT to the engine so the engine can flush its LLVM profile.
+        kill -TERM "$server" 2>/dev/null || :
+        wait_for_pid "$server" "$stop_timeout"
+        if kill -0 "$server" 2>/dev/null; then
+            echo 'PGO: server did not stop after SIGTERM; cleaning its process group' >&2
+        fi
+        if [ "$group_cleanup_done" != 1 ]; then
+            kill -TERM -- "-$server" 2>/dev/null || :
+            n=0
+            while kill -0 -- "-$server" 2>/dev/null && [ "$n" -lt 30 ]; do
+                sleep 1
+                n=$((n + 1))
+            done
+            if kill -0 -- "-$server" 2>/dev/null; then
+                kill -KILL -- "-$server" 2>/dev/null || :
+            fi
+            group_cleanup_done=1
+        fi
+        wait "$server" 2>/dev/null || :
+    }
+
+    trap 'stop_perf; stop_server' EXIT
+    trap 'exit 1' HUP INT TERM
+
+    ready=0
+    i=0
+    while [ "$i" -lt "$start_timeout" ]; do
+        if curl -fsS --max-time 2 "http://$host:$port/health" 2>/dev/null |
+           grep -q '"status"[[:space:]]*:[[:space:]]*"ok"'; then
+            ready=1
+            break
+        fi
+        if ! kill -0 "$server" 2>/dev/null; then
+            echo "PGO: server exited; see $profile_dir/server.log" >&2
+            exit 1
+        fi
+        sleep 1
+        i=$((i + 1))
+    done
+    [ "$ready" = 1 ] || {
+        echo "PGO: server did not become ready; see $profile_dir/server.log" >&2
+        exit 1
+    }
+
+    start_perf() {
+        _scope=$1
+        # The perf-mode probe above selected the call-graph engine that works
+        # on this machine; skip the LBR attempt when the CPU rejects branch
+        # stacks so the sampling pass starts with the engine that succeeds.
+        [ "${perf_cg:-lbr}" = lbr ] || return 1
+        if [ "$_scope" = all ]; then
+            perf record -e cycles -F 999 --call-graph lbr -a -o "$perf_data" -- sleep "$sample_timeout" >/dev/null 2>&1 &
+        else
+            perf record -e cycles -F 999 --call-graph lbr -p "$_scope" -o "$perf_data" -- sleep "$sample_timeout" >/dev/null 2>&1 &
+        fi
+        _pid=$!
+        sleep 2
+        if ! kill -0 "$_pid" 2>/dev/null; then
+            return 1
+        fi
+        perf_pid=$_pid
+    }
+
+    start_perf_stack() {
+        _scope=$1
+        if [ "$_scope" = all ]; then
+            perf record -e cycles -F 999 -g -a -o "$perf_data" -- sleep "$sample_timeout" >/dev/null 2>&1 &
+        else
+            perf record -e cycles -F 999 -g -p "$_scope" -o "$perf_data" -- sleep "$sample_timeout" >/dev/null 2>&1 &
+        fi
+        _pid=$!
+        sleep 2
+        if ! kill -0 "$_pid" 2>/dev/null; then
+            return 1
+        fi
+        perf_pid=$_pid
+    }
+
+    if [ "$mode" = perf ]; then
+        n=0
+        engine_pid=''
+        while [ "$n" -lt 30 ]; do
+            engine_pid=$(find_engine_pid "$server" "$build_dir/strata" 2>/dev/null || :)
+            [ -n "$engine_pid" ] && break
+            sleep 1
+            n=$((n + 1))
+        done
+        if [ -n "$engine_pid" ]; then
+            echo "PGO: sampling engine pid $engine_pid for up to ${sample_timeout}s" >&2
+            if ! start_perf "$engine_pid" lbr; then
+                echo 'PGO: perf LBR recording failed; retrying without LBR' >&2
+                rm -f "$perf_data"
+                if ! start_perf_stack "$engine_pid"; then
+                    echo 'PGO: perf recording could not be started' >&2
+                    exit 1
+                fi
+            fi
+        else
+            echo 'PGO: engine child not found; using system-wide perf sampling' >&2
+            if ! start_perf all lbr; then
+                rm -f "$perf_data"
+                if ! start_perf_stack all; then
+                    echo 'PGO: perf recording could not be started' >&2
+                    exit 1
+                fi
+            fi
+        fi
+    fi
+
+    echo 'PGO: server ready; training with a chat completion' >&2
+    curl -fsS --max-time "$request_timeout" \
+        -H 'Content-Type: application/json' \
+        -d "{\"messages\":[{\"role\":\"user\",\"content\":\"$prompt\"}],\"max_tokens\":$max_tokens}" \
+        "http://$host:$port/v1/chat/completions" > "$profile_dir/response.json"
+
+    stop_perf
+    stop_server
+    trap - EXIT
+)
+
+if [ "$mode" = llvm ]; then
+    if ! find "$profile_dir" -name '*.profraw' | grep -q .; then
+        echo 'PGO: no LLVM profile data produced; see pgo-data/server.log' >&2
+        exit 1
+    fi
+    # shellcheck disable=SC2046
+    "$profdata" merge -output="$profile_dir/merged.profdata" -sparse $(find "$profile_dir" -name '*.profraw')
+    [ -s "$profile_dir/merged.profdata" ] || {
+        echo 'PGO: llvm-profdata produced an empty merged profile' >&2
+        exit 1
+    }
+else
+    [ -s "$perf_data" ] || {
+        echo 'PGO: no perf sample data produced; see pgo-data/server.log' >&2
+        exit 1
+    }
+    ok=0
+    if "$profgen" --binary="$build_dir/strata" --perfdata="$perf_data" --output="$profile_dir/sample.profdata" > "$profile_dir/profgen.log" 2>&1; then
+        ok=1
+    elif command -v perf >/dev/null 2>&1 && perf script -i "$perf_data" > "$perf_script" 2> "$profile_dir/perfscript.log"; then
+        if "$profgen" --binary="$build_dir/strata" --perfscript="$perf_script" --output="$profile_dir/sample.profdata" >> "$profile_dir/profgen.log" 2>&1; then
+            ok=1
+        fi
+    fi
+    if [ "$ok" != 1 ]; then
+        echo 'PGO: llvm-profgen could not convert perf data; see pgo-data/profgen.log and pgo-data/perf.data' >&2
+        echo 'PGO: this llvm-profgen only accepts LBR/BRBE branch-stack samples; frame-pointer (-g) data is rejected' >&2
+        exit 1
+    fi
+    [ -s "$profile_dir/sample.profdata" ] || {
+        echo 'PGO: llvm-profgen produced an empty sample profile' >&2
+        exit 1
+    }
+fi
+
+rm -rf "$build_dir"
+configure_pass use
+build_targets
+
+# Upstream has no install rules. Do not build/install all microbenchmarks.
+printf '{"version":"%s"}
+' "$engine_version" > "$build_dir/BUILD.json"
+install -Dm755 build/strata "$1/usr/lib/strata/bin/strata"
+install -Dm644 "$build_dir/BUILD.json" "$1/usr/lib/strata/bin/BUILD.json"
+mkdir -p "$1/usr/lib/strata/bin/tuning" "$1/usr/bin"
+cp terminal/tools/hip/*-hipblaslt-*.txt "$1/usr/lib/strata/bin/tuning/"
+ln -s ../lib/strata/bin/strata "$1/usr/bin/strata"
+for bin in strata-plan strata-gguf strata-dequant strata-device; do
+    install -Dm755 "build/$bin" "$1/usr/bin/$bin"
+done
+install -Dm755 build/src/inkling2/strata-inkling "$1/usr/bin/strata-inkling"
+install -Dm644 LICENSE "$1/usr/share/licenses/strata/LICENSE"
+install -Dm644 README.md "$1/usr/share/doc/strata/README.md"
+
+# Bundle the upstream Python server, control/CLI packages, tools and data (all under terminal/ since 0.2.16).
+mkdir -p "$1/usr/lib/strata"
+for d in serve strata_control strata_cli tools data; do
+    cp -R "terminal/$d" "$1/usr/lib/strata/$d"
+done
+install -Dm644 terminal/strata.py "$1/usr/lib/strata/strata.py"
+install -Dm755 strata-server "$1/usr/bin/strata-server"
+install -Dm644 terminal/requirements.txt "$1/usr/share/doc/strata/requirements-upstream.txt"
