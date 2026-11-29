@@ -1,10 +1,14 @@
-# ROCm 7.2.4 and Strata on KISS/musl (x86_64)
+# ROCm 10.2 and Strata on KISS/musl (x86_64)
 
-These packages provide the HIP compute subset of ROCm: a private AMD LLVM,
-AMDGPU device bitcode, COMGR, the KFD/HSA runtime, HIP/hipcc, rocBLAS with
-Tensile-generated GEMM kernels, hipBLAS, and rocminfo. `rocm` is a convenience
-meta-package. This is a source port, not AMD's glibc binary distribution; no
-`gcompat`, replacement libc, or changes to the system LLVM are used.
+These packages provide ROCm 10.2 (TheRock monorepo tag `therock-10.2`) built
+from source for musl: a private AMD LLVM, AMDGPU device bitcode, COMGR, the
+KFD/HSA runtime, HIP/hipcc, rocminfo, rocm-smi-lib/amdsmi, rocprofiler-register/
+-sdk, roctracer, aqlprofile, the rocPRIM/hipCUB/rocThrust/rocRAND/hipRAND
+primitives, rocBLAS (Tensile), hipBLAS, hipBLASLt, rocSPARSE/hipSPARSE,
+rocSOLVER/hipSOLVER, rocFFT/hipFFT, Composable Kernel, MIOpen and RCCL. `rocm`
+is a convenience meta-package. This is a source port, not AMD's glibc binary
+distribution; no `gcompat`, replacement libc, or changes to the system LLVM
+are used.
 
 ## Build and install
 
@@ -67,19 +71,22 @@ consult the pinned Strata README and cmake/hip_backend.cmake. Its ordinary HIP
 backend assumes wave32 RDNA GPUs. The experimental `gfx906` path additionally
 requires `KISS_STRATA_GFX906=ON`; it is not enabled here or covered by RDNA3 tests.
 
-hipBLASLt is deliberately omitted; Strata's optional hipBLASLt lookup is
-disabled in its build and its hipBLAS path is used instead.
 Tensile is **not** disabled: rocBLAS includes real architecture-specific GEMM
-code objects. hipBLAS's optional rocSOLVER API and Fortran clients are disabled.
-OpenCL, MIOpen, RCCL, rocSOLVER, profiling tools, and a full ROCm SDK are outside
-this package set. COMGR's optional SPIR-V support is disabled.
+code objects (Tensile comes from the monorepo's `shared/tensile`). hipBLAS's
+optional rocSOLVER API and Fortran clients are disabled; hipSPARSE builds with
+`-DHIPSPARSE_ENABLE_FORTRAN=OFF`. hipBLASLt builds without OpenMP, rocm-smi and
+mxDataGenerator (client-only). RCCL builds with ROCTX and without BFD/MSCCL++.
+OpenCL and COMGR's optional SPIR-V support are disabled.
 
-Sources are release archives for ROCm 7.2.4, not prebuilt binaries. The component
-versions differ (e.g. AMD LLVM 22.0.0, rocBLAS 5.2.0, hipBLAS 3.2.0); their KISS
-versions identify the coherent ROCm release. Tensile 4.45.0 is a separate
-pinned source tarball, commit `1e7797f5b290e828c9ab5c7ce5d4ea3f050b37e3`; the
-7.2.4 rocBLAS archive has no `tensile_tag.txt`. Strata 0.2.7 comes from release
-tag `v0.2.7`; its native expert ggml sources stay pinned to llama.cpp
+Sources are the `therock-10.2` archives of the combined repositories
+rocm-systems (`projects/*`, `shared/sha256`), llvm-project (`amd/*`) and
+rocm-libraries (`projects/*`, `shared/tensile`), plus the separate rocm-cmake
+and HIPIFY repositories; not prebuilt binaries. AMD LLVM is 24.0.0git. The
+rocprofiler-register/-sdk sources are "-full" archives with their submodules
+(and `rocm-shared/sha256`) vendored. Component library versions differ; their
+KISS versions (`10.2`) identify the coherent release. Strata comes from its
+release tag; its native expert ggml sources stay pinned to llama.cpp
+`3cf03257f219afbe7334045ff7c6a06ac68c627d`. Both are KISS sources, so Strata
 `3cf03257f219afbe7334045ff7c6a06ac68c627d`. Both are KISS sources, so Strata
 performs no FetchContent download at build time. The package installs `strata`,
 `strata-plan`, `strata-gguf`, `strata-dequant`, `strata-device` and
@@ -95,9 +102,11 @@ must be supplied separately and are not downloaded by the package.
 * AMD Clang recognizes KISS's x86_64 musl GCC triples to locate libstdc++ and
   startup files. Host executables target musl; device objects target AMDGPU.
 * Private compiler-rt builtins are built for the host musl triple, including
-  `_Float16` conversion helpers needed by HIP-generated host code. Compile-only
-  `_Float16`/`__bf16` capability probes and the detected bfloat16 definition keep
-  the helpers' calling convention consistent with Clang's host code. Sanitizers
+  `_Float16`/`__bf16` conversion helpers needed by HIP-generated host code.
+  Upstream compiler-rt detects `__bf16` but never defines
+  `COMPILER_RT_HAS_BFLOAT16`, so its bf16 helpers took `uint16_t` in a GPR
+  while Clang passes `__bf16` in XMM (wrong x86-64 ABI, also present in
+  7.2.4); the recipe defines it when the probe succeeds. Sanitizers
   and the other optional compiler-rt runtimes are not included.
 * HSA cache flushing uses x86 CPUID for the CLFLUSH line size on musl,
   which has no glibc-specific cache-size `sysconf` keys.
@@ -115,15 +124,22 @@ must be supplied separately and are not downloaded by the package.
 * The HSA loader returns `0` instead of `NULL` from an integer-valued
   symbol lookup; musl defines `NULL` as `nullptr` in C++, which does not
   convert.
-* hipBLAS 7.2.4 declares only CXX at project scope, so no Fortran-language
+* hipBLAS 10.2 declares only CXX at project scope, so no Fortran-language
   workaround is needed; Fortran clients are off via
   `-DBUILD_FORTRAN_CLIENTS=OFF`.
+* ROCm 10.2 under musl/gcc 16 additionally needs: `#undef PAGE_SIZE` before
+  rocprofiler-sdk's ELF page-size constant (musl `limits.h` macro); `<chrono>`
+  parsed before HIP's empty `__noinline__` in rocFFT; a forced `<cstdint>` for
+  hipBLASLt's `shared/stinkytofu`; `<iostream>` in RCCL's DDA IPC init; RCCL's
+  musl seds (`dladdr` instead of `dladdr1`, backtrace stubs, `dlsym` instead of
+  `dlvsym`); and hipcc/MIOpen looking for Clang in `<rocm>/llvm` rather than
+  TheRock's `<rocm>/lib/llvm`.
 * rocBLAS makes ROCtx optional; these recipes disable it while retaining the
   real Tensile GEMM kernels. HIP's profiler-register runtime is also disabled;
   the CppHeaderParser-based profiling-header generation is still performed.
 * Strata's `rocm6-blas` patch keeps the real-`rocblas_handle` cuBLAS shim
   gated on hipBLAS before version 3, with an explicit rocBLAS link (not a handle
-  cast or a fake workspace). The packaged hipBLAS is 3.2.0, so that branch is not
+  cast or a fake workspace). The packaged hipBLAS is 3.8 (soname 3), so that branch is not
   selected: `strata` uses hipBLAS 3's own cuBLAS-compatible API, and
   `librocblas.so.5` is still linked for Strata's rocBLAS prefill path.
 * Strata's Q2 signed-zero workaround is ungated for HIP in 0.2.7: the

@@ -1,8 +1,8 @@
 --- a/llvm/lib/Support/Threading.cpp
 +++ b/llvm/lib/Support/Threading.cpp
-@@ -77,8 +77,8 @@
- // keyword.
- #include "llvm/Support/thread.h"
+@@ -78,8 +78,8 @@
+   return std::min((unsigned)MaxThreadCount, ThreadsRequested);
+ }
  
 -#if defined(__APPLE__)
 -  // Darwin's default stack size for threads except the main one is only 512KB,
@@ -13,7 +13,7 @@
    // main thread (8MB) before creation.
 --- a/clang/lib/Driver/ToolChains/Gnu.cpp
 +++ b/clang/lib/Driver/ToolChains/Gnu.cpp
-@@ -2547,6 +2547,8 @@
+@@ -2390,6 +2390,8 @@
  
    static const char *const X86_64LibDirs[] = {"/lib64", "/lib"};
    static const char *const X86_64Triples[] = {

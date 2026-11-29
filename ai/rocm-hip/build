@@ -4,11 +4,11 @@ prefix=${KISS_ROCM_PREFIX:-/usr/lib/rocm}
 export ROCM_PATH="$prefix" HIP_PATH="$prefix" HIP_PLATFORM=amd
 export HIP_CLANG_PATH="$prefix/llvm/bin"
 export PATH="$prefix/llvm/bin:$prefix/bin:$PATH"
-patch -p1 < musl-stack.patch
-patch -p1 < musl-path.patch
+patch -d projects/clr -p1 < musl-stack.patch
+patch -d projects/clr -p1 < musl-path.patch
 # musl: initial-exec TLS breaks dlopen (python/torch)
-sed -i "s/ __attribute__((tls_model(\"initial-exec\")))//" rocclr/thread/thread.hpp rocclr/thread/thread.cpp rocclr/platform/activity.hpp rocclr/platform/activity.cpp
-cmake -B build -G Ninja \
+sed -i "s/ __attribute__((tls_model(\"initial-exec\")))//" projects/clr/rocclr/thread/thread.hpp projects/clr/rocclr/thread/thread.cpp projects/clr/rocclr/platform/activity.hpp projects/clr/rocclr/platform/activity.cpp
+cmake -S projects/clr -B build -G Ninja \
     -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX="$prefix" \
@@ -20,7 +20,7 @@ cmake -B build -G Ninja \
     -DCLR_BUILD_HIP=ON \
     -DCLR_BUILD_OCL=OFF \
     -DHIP_PLATFORM=amd \
-    -DHIP_COMMON_DIR="$PWD/HIP" \
+    -DHIP_COMMON_DIR="$PWD/projects/hip" \
     -DHIPCC_BIN_DIR="$prefix/bin" \
     -DROCM_INSTALL_PATH="$prefix" \
     -DCMAKE_DISABLE_FIND_PACKAGE_rocprofiler-register=ON \

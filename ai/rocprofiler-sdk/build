@@ -19,12 +19,15 @@ done
 # musl: drop glibc-internal __locale_struct printers; __ptrace_request is glibc-only
 awk '/^inline static std::ostream&$/{h=$0; getline; if($0 ~ /const __locale_struct& v\)/){skip=1; next} print h} skip{if($0=="}")skip=0; next} {print}' \
     source/lib/rocprofiler-sdk/hip/details/ostream.hpp > o.tmp && mv o.tmp source/lib/rocprofiler-sdk/hip/details/ostream.hpp
-sed -i 's/__ptrace_request/int/g' source/lib/rocprofv3-attach/*.cpp source/lib/rocprofv3-attach/*.hpp 2>/dev/null || true
+find source/lib/rocprofiler-sdk-rocattach -name "*.[ch]pp" | xargs sed -i "s/__ptrace_request/int/g"
+# musl: limits.h defines PAGE_SIZE as a macro
+sed -i "s/^const ELFIO::Elf_Xword PAGE_SIZE = /#undef PAGE_SIZE\n&/" source/lib/common/elf_utils.cpp
 
 # A semicolon-separated list; use the same targets everywhere.
 archs=${KISS_ROCM_ARCHS:-gfx1100}
 
 cmake -B build -G Ninja \
+    -DROCPROFILER_SDK_ROCM_SHA256_DIR="$PWD/rocm-shared/sha256" \
     -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX="$prefix" \

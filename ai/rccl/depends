@@ -9,3 +9,4 @@ rocprofiler-register
 python
 hipify-perl make
 perl make
+roctracer

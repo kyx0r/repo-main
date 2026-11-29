@@ -8,7 +8,7 @@ export PATH="$prefix/llvm/bin:$prefix/bin:$PATH"
 # A semicolon-separated list; use the same targets everywhere.
 archs=${KISS_ROCM_ARCHS:-gfx1100}
 
-cmake -B build -G Ninja \
+cmake -S projects/aqlprofile -B build -G Ninja \
     -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX="$prefix" \

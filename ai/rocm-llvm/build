@@ -4,6 +4,9 @@
 [ "$(uname -m)" = x86_64 ] || { echo 'ROCm recipe supports x86_64 musl only' >&2; exit 1; }
 prefix=${KISS_ROCM_PREFIX:-/usr/lib/rocm}
 patch -p1 < musl.patch
+# compiler-rt detects __bf16 but never defines COMPILER_RT_HAS_BFLOAT16, so the
+# bf16 builtins take uint16_t (GPR) instead of __bf16 (XMM): wrong x86-64 ABI.
+sed -i "s/^\( *\)list(APPEND \${arch}_SOURCES \${BF16_SOURCES})/&\n\1list(APPEND BUILTIN_CFLAGS_\${arch} -DCOMPILER_RT_HAS_BFLOAT16)/" compiler-rt/lib/builtins/CMakeLists.txt
 
 cmake -S llvm -B build -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \

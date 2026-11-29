@@ -1,6 +1,7 @@
 cmake make
 miopen
 hipblas
+hipfile
 hipblaslt
 rocblas
 hipfft

@@ -3,6 +3,7 @@ git make
 hipblas-common
 msgpack-cxx make
 python make
+python-cloudpickle make
 python-joblib make
 python-msgpack make
 python-packaging make

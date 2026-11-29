@@ -6,8 +6,10 @@ export HIP_CLANG_PATH="$prefix/llvm/bin"
 export PATH="$prefix/llvm/bin:$prefix/bin:$PATH"
 
 # Source is the rocm-libraries monorepo (needs shared/origami). nanobind
-# comes from sources (offline). TensileCreateLibrary wants rocm-smi: patched.
-patch -p1 < no-rocm-smi.patch
+# comes from sources (offline). Since 10.2 a missing amd-smi only warns.
+
+# shared/stinkytofu headers miss <cstdint> (gcc 16 libstdc++ no longer pulls it in)
+export CXXFLAGS="$CXXFLAGS -include cstdint"
 
 archs=${KISS_ROCM_ARCHS:-gfx1100}
 cmake -S projects/hipblaslt -B build -G Ninja \
@@ -25,6 +27,7 @@ cmake -S projects/hipblaslt -B build -G Ninja \
     -DHIPBLASLT_ENABLE_ROCROLLER=OFF \
     -DHIPBLASLT_ENABLE_MARKER=OFF \
     -DHIPBLASLT_ENABLE_OPENMP=OFF \
+    -DHIPBLASLT_ENABLE_MXDATAGENERATOR=OFF \
     -DHIPBLASLT_ENABLE_ROCM_SMI=OFF \
     -DHIPBLASLT_ENABLE_FETCH=OFF \
     -DHIPBLASLT_BUNDLE_PYTHON_DEPS=ON \

@@ -1,6 +1,8 @@
 cmake make
+libdrm
+libmnl
+libnl
 rocm-cmake make
 rocm-hip
 rocm-llvm
 samurai make
-libdrm

@@ -1,4 +1,3 @@
-https://github.com/ROCm/clr/archive/refs/tags/rocm-7.2.4.tar.gz
-https://github.com/ROCm/HIP/archive/refs/tags/rocm-7.2.4.tar.gz HIP
+https://github.com/ROCm/rocm-systems/archive/refs/tags/therock-10.2.tar.gz
 patches/musl-stack.patch
 patches/musl-path.patch
