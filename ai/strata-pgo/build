@@ -508,6 +508,25 @@ rm -rf "$build_dir"
 configure_pass use
 build_targets
 
+# strata-q4-lite: the Qwen4-35B-A3B engine (arch qwen4exp_q4_lite), its own CMake
+# project.  Not PGO-trained (the training load runs the main engine only), so it
+# is built once with the release flags.
+archs=${KISS_ROCM_ARCHS:-gfx1100}
+cmake -S engine/src/q4lite -B build-q4lite -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_PREFIX_PATH="$prefix;$prefix/llvm" \
+    -DCMAKE_C_COMPILER="$clang" \
+    -DCMAKE_CXX_COMPILER="$clangxx" \
+    -DCMAKE_HIP_COMPILER="$clangxx" \
+    -DCMAKE_HIP_COMPILER_ROCM_ROOT="$prefix" \
+    -DCMAKE_CXX_FLAGS="${CXXFLAGS:+$CXXFLAGS }-DSTRATA_GGUF_MAIN_DISABLED=1" \
+    -DCMAKE_INSTALL_RPATH="$prefix/lib;$prefix/llvm/lib" \
+    -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+    -DQ4LITE_HIP=ON \
+    -DQ4LITE_HIP_ARCH="$archs" \
+    -DQ4LITE_VENDORED_ZSTD=ON
+cmake --build build-q4lite --target strata-q4-lite
+
 # Upstream has no install rules. Do not build/install all microbenchmarks.
 printf '{"version":"%s"}
 ' "$engine_version" > "$build_dir/BUILD.json"
@@ -520,6 +539,8 @@ for bin in strata-plan strata-gguf strata-dequant strata-device; do
     install -Dm755 "build/$bin" "$1/usr/bin/$bin"
 done
 install -Dm755 build/src/inkling2/strata-inkling "$1/usr/bin/strata-inkling"
+install -Dm755 build-q4lite/strata-q4-lite "$1/usr/lib/strata/bin/strata-q4-lite"
+ln -s ../lib/strata/bin/strata-q4-lite "$1/usr/bin/strata-q4-lite"
 install -Dm644 LICENSE "$1/usr/share/licenses/strata/LICENSE"
 install -Dm644 README.md "$1/usr/share/doc/strata/README.md"
 
