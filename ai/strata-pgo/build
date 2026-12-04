@@ -295,7 +295,7 @@ build_targets
 [ -x "$build_dir/strata" ] || { echo 'PGO: missing built strata binary' >&2; exit 1; }
 [ -d "$PWD/terminal/serve" ] || { echo 'PGO: missing source terminal/serve directory' >&2; exit 1; }
 engine_version=$(grep -a -o "engine=[0-9.]*" "$build_dir/strata" 2>/dev/null | head -n 1 | cut -d= -f2)
-[ -n "$engine_version" ] || engine_version=0.1.70
+[ -n "$engine_version" ] || engine_version=0.1.74
 printf '{"version":"%s"}
 ' "$engine_version" > "$build_dir/BUILD.json"
 
