@@ -1,0 +1,53 @@
+#!/bin/sh -e
+
+prefix=${KISS_ROCM_PREFIX:-/usr/lib/rocm}
+export ROCM_PATH="$prefix" HIP_PATH="$prefix" HIP_PLATFORM=amd
+export HIP_CLANG_PATH="$prefix/llvm/bin"
+export PATH="$prefix/llvm/bin:$prefix/bin:$PATH"
+
+patch -p1 < strata-0.1.45-hip-fixes.patch
+patch -p1 < musl-execinfo.patch
+patch -p1 < done-line-prompt-speed.patch
+patch -p1 < inkling-done-reused.patch
+patch -p1 < inkling-long-period-loop.patch
+
+archs=${KISS_ROCM_ARCHS:-gfx1100}
+# 0.2.16 split the repo: the CMake engine is engine/, the Python app (serve, strata_cli, strata_control, tools, data) is terminal/.
+cmake -S engine -B build -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/usr \
+    -DCMAKE_PREFIX_PATH="$prefix;$prefix/llvm" \
+    -DCMAKE_C_COMPILER="$prefix/llvm/bin/clang" \
+    -DCMAKE_CXX_COMPILER="$prefix/llvm/bin/clang++" \
+    -DCMAKE_HIP_COMPILER="$prefix/llvm/bin/clang++" \
+    -DCMAKE_HIP_COMPILER_ROCM_ROOT="$prefix" \
+    -DCMAKE_HIP_ARCHITECTURES="$archs" \
+    -DGPU_TARGETS="$archs" \
+    -DCMAKE_INSTALL_RPATH="$prefix/lib;$prefix/llvm/lib" \
+    -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+    -DCMAKE_REQUIRE_FIND_PACKAGE_hipblaslt=ON \
+    -DFETCHCONTENT_FULLY_DISCONNECTED=ON \
+    -DSTRATA_NATIVE_EXPERTS=ON \
+    -DSTRATA_ENABLE_CUDA=OFF \
+    -DSTRATA_ENABLE_HIP=ON \
+    -DSTRATA_HIP_GFX906="${KISS_STRATA_GFX906:-OFF}" \
+    -DSTRATA_PORTABLE="${KISS_STRATA_PORTABLE:-OFF}" \
+    -DSTRATA_BUILD_TESTS=OFF
+
+# Upstream has no install rules. Do not build/install all microbenchmarks.
+cmake --build build --target strata
+# Installed side by side with ai/strata: everything lives in /usr/lib/strata-looped
+# (engine at bin/strata, so load-strata.sh finds it as <root>/bin/strata).
+r=/usr/lib/strata-looped
+install -Dm755 build/strata "$1$r/bin/strata"
+mkdir -p "$1$r/bin/tuning" "$1/usr/bin"
+cp terminal/tools/hip/*-hipblaslt-*.txt "$1$r/bin/tuning/"
+ln -s "../lib/strata-looped/bin/strata" "$1/usr/bin/strata-looped"
+for d in serve strata_control strata_cli tools data; do
+    cp -R "terminal/$d" "$1$r/$d"
+done
+install -Dm644 terminal/strata.py "$1$r/strata.py"
+install -Dm644 terminal/requirements.txt "$1$r/requirements.txt"
+install -Dm755 strata-looped-server "$1/usr/bin/strata-looped-server"
+install -Dm644 LICENSE "$1/usr/share/licenses/strata-looped/LICENSE"
+install -Dm644 README.md "$1/usr/share/doc/strata-looped/README.md"
