@@ -5,3 +5,4 @@ patches/done-line-prompt-speed.patch
 patches/inkling-done-reused.patch
 patches/inkling-long-period-loop.patch
 strata-server
+patches/qwen4-reuse.patch
