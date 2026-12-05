@@ -8,10 +8,10 @@ prefix=${KISS_ROCM_PREFIX:-/usr/lib/rocm}
 hipcc=$prefix/bin/hipcc
 hipblas_config=$prefix/lib/cmake/hipblas/hipblas-config.cmake
 
-# KISS_HIP=1 forces the HIP backend on, KISS_HIP=0 forces it off, and anything
-# else picks HIP when a usable ROCm install is in $prefix. A HIP build needs
-# the rocm packages, which are not in depends (this recipe also serves Vulkan
-# only hosts): kiss I(hipblas rocm-hip) pulls in everything required.
+# Vulkan is the default backend: on the 7900 XTX it decodes ~37% faster than
+# HIP (85 vs 62 t/s, UD-Q4_K_M) at the cost of ~26% slower prefill.
+# KISS_HIP=1 builds the HIP backend instead (needs the rocm packages, which
+# are not in depends: kiss I(hipblas rocm-hip)).
 case "$KISS_HIP" in
 	1)
 		if ! [ -x "$hipcc" ] || ! [ -f "$hipblas_config" ]; then
@@ -21,11 +21,7 @@ case "$KISS_HIP" in
 		fi
 		hip=1
 	;;
-	0) hip=0 ;;
-	*)
-		hip=0
-		[ -x "$hipcc" ] && [ -f "$hipblas_config" ] && hip=1
-	;;
+	*) hip=0 ;;
 esac
 
 if [ "$hip" = 1 ]; then
@@ -57,7 +53,7 @@ fi
 if [ "$KISS_HIP" = 0 ]; then
 	echo "KISS_HIP=0, building llama.cpp with Vulkan backend"
 else
-	echo "No usable ROCm/HIP install in $prefix, building llama.cpp with Vulkan backend"
+	echo "Building llama.cpp with Vulkan backend"
 fi
 
 cmake -B build \
