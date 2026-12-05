@@ -1,7 +1,0 @@
-https://github.com/alesha-pro/Strata/archive/a8f45982ba0c63d767e16536334919e94bac1e0b.tar.gz
-patches/strata-0.1.45-hip-fixes.patch
-patches/musl-execinfo.patch
-patches/done-line-prompt-speed.patch
-patches/inkling-done-reused.patch
-patches/inkling-long-period-loop.patch
-strata-looped-server
