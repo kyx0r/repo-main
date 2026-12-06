@@ -1,0 +1,60 @@
+#!/bin/sh -e
+
+export DESTDIR="$1"
+
+# This box is 2x RX 7900 XTX = Navi 31 = gfx1100 (RDNA3), which Loom lists as
+# "Correctness Broad / Performance Tuned".  Selectors are ';' separated (see
+# BUILDING.md); override for other silicon with KISS_LOOM_AMDGPU_TARGETS, e.g.
+#   KISS_LOOM_AMDGPU_TARGETS="gfx110X-all" kiss I(ai/hrx-loom)
+targets=${KISS_LOOM_AMDGPU_TARGETS:-gfx1100}
+tl=
+for t in $targets; do
+	tl=${tl:+$tl;}$t
+done
+
+# No LLVM and no ROCm SDK at build time: libamdf talks to amdgpu/KFD directly
+# and ships its own DRM/KFD protocol headers, so nothing from the rocm-* or
+# vulkan packages is needed.  The amdgpu/KFD provider is the CMake default
+# (AMDF_LINUX_GPU_PROVIDER=kfd is a Bazel-only knob with no CMake effect), and
+# WSL's dxg provider does not apply here.  The loom/python runtime bindings do
+# want Python >= 3.12, which this repo's python provides.
+#
+# IREE_BUILD_TESTS=OFF: without it the build asks for
+#   loom::target::emit::native::x86::test::reference_callable (missing target)
+# IREE_ENABLE_WERROR_FLAG=OFF: gcc -Werror=array-bounds at
+#   loom/src/loom/format/bytecode/writer/encoder.c:97
+# CMAKE_INSTALL_LIBDIR=lib: GNUInstallDirs otherwise picks lib64.
+cmake -B build -G Ninja \
+	-DCMAKE_BUILD_TYPE=Release \
+	-DAMDF_BUILD=ON \
+	-DAMDF_FAMILY_RDNA=ON \
+	-DAMDF_FAMILY_CDNA=OFF \
+	-DAMDF_FAMILY_XDNA=OFF \
+	-DLOOM_TARGET_ALL_AMD_GPU=ON \
+	-DLOOM_ARCH_AMDGPU_TARGETS="$tl" \
+	-DIREE_BUILD_TESTS=OFF \
+	-DIREE_ENABLE_WERROR_FLAG=OFF \
+	-DCMAKE_INSTALL_PREFIX=/usr \
+	-DCMAKE_INSTALL_LIBDIR=lib
+
+cmake --build build
+cmake --install build
+
+# bin/ installs 202MB, ~136MB of it developer-only tooling: the iree-* replay
+# and profiling tools, the vm-as/vm-dis pair, and the loom-* unit-test drivers
+# (loom-test, loom-check, loom-opt, loom-format, loom-link,
+# loom-corpus-compile-xfails).  Kept: the serving and single-kernel execution
+# paths, the compiler, the benchmark driver used to measure on-target
+# performance, and the two device-info dumps.  KISS_LOOM_KEEP_ALL=1 keeps all.
+if [ "$KISS_LOOM_KEEP_ALL" != 1 ]; then
+	cd "$1/usr/bin"
+	for f in *; do
+		case "$f" in
+			loom-serve|loom-run|loom-compile|loom-benchmark|hrx-info|amdf-info) ;;
+			*) rm -f "$f" ;;
+		esac
+	done
+fi
+
+# Downstream static linking is not a use case for an app package.
+rm -f "$1"/usr/lib/*.a
