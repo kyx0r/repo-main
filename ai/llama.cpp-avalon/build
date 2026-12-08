@@ -2,6 +2,13 @@
 
 export DESTDIR="$1"
 
+# Local fix for freriadoc/Avalon#106 (decode deadlock: hipHostFree inside
+# seq_snapshots_capture). Drop it once upstream carries an equivalent fix.
+for p in *.patch; do
+	[ -f "$p" ] || continue
+	patch -p1 < "$p"
+done
+
 # Avalon is a llama.cpp fork and installs the same file names (llama-server,
 # libllama.so, libggml*.so, headers, cmake files). To coexist with the stock
 # llama.cpp package, the whole tree goes into its own prefix and only the

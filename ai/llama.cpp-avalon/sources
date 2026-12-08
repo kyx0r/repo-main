@@ -1,1 +1,2 @@
 git+https://github.com/freriadoc/Avalon.git
+patches/issue-106-snapshot-free.patch
