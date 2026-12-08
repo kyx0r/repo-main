@@ -2,6 +2,14 @@
 
 export DESTDIR="$1"
 
+# Avalon is a llama.cpp fork and installs the same file names (llama-server,
+# libllama.so, libggml*.so, headers, cmake files). To coexist with the stock
+# llama.cpp package, the whole tree goes into its own prefix and only the
+# executables are exposed in /usr/bin, renamed llama-* -> avalon-*
+# (llama-server -> avalon-server, llama-cli -> avalon-cli, llama -> avalon).
+# The binaries find their private libraries through RPATH.
+avprefix=/usr/lib/llama.cpp-avalon
+
 # kiss's ROCm lives in $KISS_ROCM_PREFIX, not in the upstream default /opt/rocm.
 prefix=${KISS_ROCM_PREFIX:-/usr/lib/rocm}
 
@@ -28,6 +36,13 @@ case "$KISS_HIP" in
 	;;
 esac
 
+common_flags="
+	-DCMAKE_BUILD_TYPE=Release
+	-DCMAKE_INSTALL_PREFIX=$avprefix
+	-DCMAKE_INSTALL_LIBDIR=lib
+	-DLLAMA_BUILD_TESTS=OFF
+	-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON"
+
 if [ "$hip" = 1 ]; then
 	echo "ROCm/HIP detected in $prefix, building llama.cpp-avalon with HIP backend"
 
@@ -38,33 +53,46 @@ if [ "$hip" = 1 ]; then
 
 	arch=${KISS_ROCM_ARCHS:-gfx1100}
 
-	cmake -B build \
+	# shellcheck disable=2086
+	cmake -B build $common_flags \
 		-DGGML_HIP=ON \
-		-DCMAKE_BUILD_TYPE=Release \
-		-DCMAKE_INSTALL_PREFIX=/usr \
 		-DCMAKE_PREFIX_PATH="$prefix;$prefix/llvm" \
 		-DCMAKE_HIP_COMPILER="$prefix/llvm/bin/clang++" \
 		-DCMAKE_HIP_COMPILER_ROCM_ROOT="$prefix" \
 		-DCMAKE_HIP_ARCHITECTURES="$arch" \
 		-DCMAKE_HIP_FLAGS="-isystem $prefix/include" \
-		-DCMAKE_INSTALL_RPATH="$prefix/lib;$prefix/llvm/lib" \
-		-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
-
-	cmake --build build
-	cmake --install build
-	exit 0
-fi
-
-if [ "$KISS_HIP" = 0 ]; then
-	echo "KISS_HIP=0, building llama.cpp-avalon with Vulkan backend"
+		-DCMAKE_INSTALL_RPATH="$avprefix/lib;$prefix/lib;$prefix/llvm/lib"
 else
-	echo "No usable ROCm/HIP install in $prefix, building llama.cpp-avalon with Vulkan backend"
-fi
+	if [ "$KISS_HIP" = 0 ]; then
+		echo "KISS_HIP=0, building llama.cpp-avalon with Vulkan backend"
+	else
+		echo "No usable ROCm/HIP install in $prefix, building llama.cpp-avalon with Vulkan backend"
+	fi
 
-cmake -B build \
-	-DGGML_VULKAN=ON \
-	-DCMAKE_BUILD_TYPE=Release \
-	-DCMAKE_INSTALL_PREFIX=/usr
+	# shellcheck disable=2086
+	cmake -B build $common_flags \
+		-DGGML_VULKAN=ON \
+		-DCMAKE_INSTALL_RPATH="$avprefix/lib"
+fi
 
 cmake --build build
 cmake --install build
+
+# Expose the executables as avalon-*. They are moved, not symlinked: the
+# server's router mode re-executes itself via /proc/self/exe, which resolves
+# to the real file either way.
+mkdir -p "$1/usr/bin"
+
+for bin in "$1$avprefix/bin/"*; do
+	name=${bin##*/}
+
+	case $name in
+		llama)    new=avalon ;;
+		llama-*)  new=avalon-${name#llama-} ;;
+		*)        new=avalon-$name ;;
+	esac
+
+	mv -f "$bin" "$1/usr/bin/$new"
+done
+
+rmdir "$1$avprefix/bin"
