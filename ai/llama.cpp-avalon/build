@@ -2,8 +2,10 @@
 
 export DESTDIR="$1"
 
-# Local patches, if any. There are none right now: the #106 decode deadlock
-# (hipHostFree inside seq_snapshots_capture) is fixed upstream since 71246b3.
+# Local patches. looped-qwen4.patch is Francesco149/Avalon-looped-qwen4 (branch
+# loop-v4, 264c8cea6) rebased onto the pinned commit: the looped Qwen4 adapter
+# (LLAMA_LOOP_ADAPTER), LoopCD-Hidden, MoE header aliasing for MTP, and the
+# adapter converter. Regenerate it whenever the pin in sources moves.
 for p in *.patch; do
 	[ -f "$p" ] || continue
 	patch -p1 < "$p"
@@ -103,3 +105,17 @@ for bin in "$1$avprefix/bin/"*; do
 done
 
 rmdir "$1$avprefix/bin"
+
+# The looped adapter converter (ckpt_best.safetensors -> T=N GGUF). It imports
+# the gguf module from <avalon-checkout>/gguf-py, so ship the matching gguf-py
+# next to it, plus a wrapper that passes that directory as the first argument:
+#   avalon-convert-looped-adapter ckpt_best.safetensors out.gguf --passes 3
+share=$avprefix/share/looped-qwen4
+mkdir -p "$1$share"
+cp -R gguf-py "$1$share/gguf-py"
+find "$1$share" -name __pycache__ -type d -exec rm -rf {} +
+install -m755 tools/looped-qwen4/convert-adapter.py "$1$share/convert-adapter.py"
+
+printf '#!/bin/sh\nexec python3 %s/convert-adapter.py %s "$@"\n' "$share" "$share" \
+	> "$1/usr/bin/avalon-convert-looped-adapter"
+chmod 755 "$1/usr/bin/avalon-convert-looped-adapter"

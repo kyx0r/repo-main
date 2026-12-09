@@ -1,0 +1,1228 @@
+diff --git a/README-LOOPED-QWEN4.md b/README-LOOPED-QWEN4.md
+new file mode 100644
+index 00000000..b5f393d2
+--- /dev/null
++++ b/README-LOOPED-QWEN4.md
+@@ -0,0 +1,93 @@
++# Avalon-looped-qwen4 (`loop-v4` branch)
++
++A specialized fork of [`freriadoc/Avalon`](https://github.com/freriadoc/Avalon) (pinned at `224c47c`) patched to run **Looped Qwen4-35B-A3B** ([`sliderforthewin/Looped-Qwen4-35B-A3B`](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B), Open-Channel v4 multi-pass recurrence + `LoopCD-Hidden`) at full `UD-Q4_K_XL` + MTP speculative decoding on a **single 16 GiB consumer AMD GPU + host RAM**.
++
++Companion turnkey benchmark suite & results: **[`Francesco149/looped-qwen4-eval`](https://github.com/Francesco149/looped-qwen4-eval)**.
++
++---
++
++## Hardware Setup This Fork Is Optimized For
++
++This fork is tuned specifically for a **hybrid VRAM + host-RAM MoE streaming** machine:
++
++- **GPU**: **AMD Radeon RX 7800 XT (16 GiB VRAM, RDNA3 `gfx1101`, ROCm 7.2.x / HIP)**
++- **System RAM**: **128 GiB** (keeps the full ~34.5 GiB `UD-Q4_K_XL` MoE expert weights resident in host RAM while Avalon's dynamic GPU expert cache packs hot experts into all remaining VRAM)
++- **CPU**: **AMD Ryzen 5 3600 (6C/12T Zen 2, AVX2/FMA/BMI2/F16C)** — handles cache-miss MoE experts and prefill ring CPU share, plus optional CPU vision encoder (`--mmproj-device none`) so all 16 GiB of VRAM stays dedicated to KV/GDN caches + GPU expert cache + MTP draft head
++- **Context / Quant**: `Qwen4-35B-A3B-UD-Q4_K_XL` + `mtp-Qwen4-35B-A3B-Q8_0.gguf` (MTP draft head, `n_max=2`) at **131,072 context** (`-ctk q8_0 -ctv q4_0`, `-b 4096 -ub 4096`)
++
++### Why these specific engine patches matter on 16 GiB RDNA3
++
++1. **Pinned to `freriadoc/Avalon` `224c47c` (not `fb78456`)**: Later upstream commit `fb78456` hung at 100% GPU during warmup on RDNA3 `gfx1101` (`amdgpu: Freeing queue vital buffer ..., queue evicted`), even with no loop adapter loaded. `224c47c` includes the PR #90 vision split-graph fix and HIP prefill-ring CPU share (`c43f3ad`) while remaining rock-solid on `gfx1101`.
++2. **Qwen4-35B-A3B support + parser fix**: Integrates Avalon's Qwen4 PRs (#94–#98), llama.cpp `#33626` `qwen3-coder` parser fix, and optional orthogonal control-vector projection (`LLAMA_CVEC_PROJECT=1`).
++3. **Open-Channel v4 multi-pass looping (`LLAMA_LOOP_ADAPTER`) + `LoopCD-Hidden`**:
++   - Supports `T=2..N` recurrence passes over the middle 16 layers (`L12..27` → 56 / 72 / 88 effective layers), `s_hat_mode="rms_match"`, `delta_rms_match=true`, sparse QSA boundary mixers (`L15, 19, 23, 27`), zero-centered `GroupedOnePlusRMSNorm`, and `LoopCD-Hidden` (`LLAMA_LOOP_CD_OMEGA=0.15`, `LLAMA_LOOP_CD_REF=first`).
++   - Because `sliderforthewin/Looped-Qwen4-35B-A3B` has **zero LoRA weights** and only 4 sparse QSA boundary mixers, even `T=3` (72 effective layers) sustains **~70–76 tok/s** decode and **0.49 s** follow-up 16K TTFT on a single RX 7800 XT.
++4. **Virtual-layer host MoE weight header aliasing + `prime_moe_cache` dedup (fixes 9.12 GiB OOM with MTP)**:
++   - Reusing identical `ggml_tensor *` pointers across virtual loop layers (`L41..72`) caused `ggml_backend_sched_split_graph` to keep pass-0 `tensor_copy` buffers live across all passes (~8.65 GiB compute buffer blowup → OOM with MTP on 16 GiB VRAM) and duplicated entries in `prime_moe_cache`.
++   - Fixed by allocating distinct `ggml_tensor` headers (`la->alias_ctx`) aliasing the same `data`/`buffer` (0 extra RAM, preserves shared GPU MoE cache hits by `host_base`) and deduplicating `experts` by `w->data` in `ggml_backend_sched_prime_moe_cache`.
++5. **CRITICAL ROCm0 workaround (`GGML_CUDA_HC_UPMIX=0`)**:
++   - On `ROCm0` (`gfx1101`), Avalon's fused `hc-mix.cu` `k_hc_upmix` kernel (`T >= 256`) silently corrupted outputs (`////` / hallucinations) when looped mode processed prompts > 256 tokens.
++   - Always pass **`GGML_CUDA_HC_UPMIX=0`** when running looped modes on ROCm/HIP. (Verified 6/6 `smoke.py` pass including 61K needle at `-b 4096 -ub 4096`.)
++6. **Optional unconstrained tool-calling toggle (`LLAMA_NO_TOOL_GRAMMAR=1`)**:
++   - Gates `COMMON_GRAMMAR_TYPE_TOOL_CALLS` in `common/chat.cpp` for A/B testing. **Leave unset (constrained ON) by default** — see caveats in [`looped-qwen4-eval`](https://github.com/Francesco149/looped-qwen4-eval).
++
++---
++
++## Building (ROCm / HIP for RDNA3 `gfx1101`)
++
++Adjust `-DAMDGPU_TARGETS` and CPU ISA flags (`GGML_AVX512`, etc.) for your hardware. On NVIDIA GPUs, replace `-DGGML_HIP=ON` with `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=...`.
++
++```bash
++cmake -B build \
++  -DCMAKE_BUILD_TYPE=Release \
++  -DGGML_HIP=ON \
++  -DAMDGPU_TARGETS=gfx1101 \
++  -DLLAMA_BUILD_UI=OFF \
++  -DLLAMA_USE_PREBUILT_UI=OFF \
++  -DLLAMA_BUILD_TESTS=OFF \
++  -DGGML_SSE42=ON -DGGML_AVX=ON -DGGML_AVX2=ON \
++  -DGGML_BMI2=ON -DGGML_FMA=ON -DGGML_F16C=ON
++
++cmake --build build --target llama-server -j$(nproc)
++```
++
++---
++
++## Converting the Looped Adapter (`ckpt_best.safetensors` → GGUF)
++
++Download `ckpt_best.safetensors` and `ckpt_best.json` from [`sliderforthewin/Looped-Qwen4-35B-A3B`](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B), then convert for each pass count `T` (`2`, `3`, `4`):
++
++```bash
++python3 tools/looped-qwen4/convert-adapter.py \
++  --safetensors /path/to/ckpt_best.safetensors \
++  --config /path/to/ckpt_best.json \
++  --passes 3 \
++  --out /path/to/looped-qwen4-T3.gguf
++```
++
++Produces pre-folded adapter GGUFs: `T=2` (22.5 MiB), `T=3` (45.0 MiB), `T=4` (67.5 MiB).
++
++---
++
++## Running `llama-server` (Recommended: `T=3 + LoopCD`)
++
++```bash
++GGML_CUDA_MOE_TAIL_SKIP=0 \
++GGML_CUDA_HC_UPMIX=0 \
++LLAMA_LOOP_ADAPTER=/path/to/looped-qwen4-T3.gguf \
++LLAMA_LOOP_CD_OMEGA=0.15 \
++LLAMA_LOOP_CD_REF=first \
++./build/bin/llama-server \
++  -m /path/to/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
++  -md /path/to/mtp-Qwen4-35B-A3B-Q8_0.gguf \
++  --spec-type draft-mtp --spec-draft-n-max 2 -ubd 256 -ctkd q8_0 -ctvd q8_0 \
++  --mmproj /path/to/mmproj-F16.gguf --image-max-tokens 1536 --mmproj-device none \
++  --device ROCm0 -c 131072 -b 4096 -ub 4096 -fa on \
++  -ctk q8_0 -ctv q4_0 --jinja --parallel 1 \
++  --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0 --repeat-penalty 1.0 \
++  --host 0.0.0.0 --port 8080 --alias qwen4-35b-a3b-t3-cd \
++  --no-webui --metrics
++```
++
++- For **`T=2`**, **`T=3` (no LoopCD)**, or **`T=4`**: point `LLAMA_LOOP_ADAPTER` at the corresponding GGUF and unset `LLAMA_LOOP_CD_OMEGA` / `LLAMA_LOOP_CD_REF`.
++- For **patched-engine `T=1` (no adapter)**: unset `LLAMA_LOOP_ADAPTER` (and `GGML_CUDA_HC_UPMIX`). Note that for strict baseline comparisons against stock Qwen4, compare against an unpatched build of `freriadoc/Avalon` `224c47c`.
+diff --git a/README.md b/README.md
+index acf40e60..e937905a 100644
+--- a/README.md
++++ b/README.md
+@@ -2,6 +2,8 @@
+ 
+ # Avalon
+ 
++> **Fork notice (`loop-v4`)**: This fork pins `freriadoc/Avalon` at `224c47c` and adds **Qwen4-35B-A3B + Open-Channel v4 multi-pass looping (`T=2..N`, `LoopCD-Hidden`) + virtual-layer host MoE weight aliasing**, optimized for **16 GiB RDNA3 (RX 7800 XT, `gfx1101`) + host RAM MoE streaming**. See **[README-LOOPED-QWEN4.md](README-LOOPED-QWEN4.md)** for hardware notes, build flags, adapter conversion, and launch commands, and **[Francesco149/looped-qwen4-eval](https://github.com/Francesco149/looped-qwen4-eval)** for the turnkey benchmark suite & results.
++
+ **98 tokens/s on an AMD RX 7900 XT (PCIe 3.0, Ryzen 7 3800XT, 64 GB DDR4) for Qwen3.8-Flash-Next (125B MoE).**
+ 
+ **16 GB of RAM is enough:** the 89 GiB model runs at ~49 tokens/s with 16 GB and ~88 with 32 GB, thanks to Avalon's own
+diff --git a/common/chat.cpp b/common/chat.cpp
+index e1e17bf8..a66b02d3 100644
+--- a/common/chat.cpp
++++ b/common/chat.cpp
+@@ -1738,13 +1738,16 @@ void common_chat_session::apply_sampling(common_params_sampling & sampling) cons
+     if (!templated) {
+         return;
+     }
+-    if (!grammar_text.empty()) {
+-        sampling.grammar = {COMMON_GRAMMAR_TYPE_TOOL_CALLS, grammar_text};
++    static const bool no_tool_grammar = getenv("LLAMA_NO_TOOL_GRAMMAR") && atoi(getenv("LLAMA_NO_TOOL_GRAMMAR")) != 0;
++    if (!no_tool_grammar) {
++        if (!grammar_text.empty()) {
++            sampling.grammar = {COMMON_GRAMMAR_TYPE_TOOL_CALLS, grammar_text};
++        }
++        sampling.grammar_lazy = grammar_lazy;
++        sampling.grammar_triggers.insert(sampling.grammar_triggers.end(), grammar_triggers.begin(), grammar_triggers.end());
+     }
+-    sampling.grammar_lazy      = grammar_lazy;
+     sampling.generation_prompt = generation_prompt_text;
+     sampling.preserved_tokens.insert(preserved_tokens.begin(), preserved_tokens.end());
+-    sampling.grammar_triggers.insert(sampling.grammar_triggers.end(), grammar_triggers.begin(), grammar_triggers.end());
+ }
+ 
+ const common_chat_msg & common_chat_session::feed(const common_chat_input & chunk) {
+diff --git a/common/parsers/qwen3-coder.cpp b/common/parsers/qwen3-coder.cpp
+index 7cb9cce9..6a135a6a 100644
+--- a/common/parsers/qwen3-coder.cpp
++++ b/common/parsers/qwen3-coder.cpp
+@@ -20,12 +20,30 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
+ 
+     auto is_qwen3_coder  = !supports_reasoning;
+ 
++    // Compact reasoning: "<think>" + reasoning + "</think>" + content with no separators (Qwen4), unlike the
++    // "<think>\n...\n</think>\n\n" of Qwen3.5. The template shows it when thinking is turned off.
++    bool compact_think = false;
++    if (supports_reasoning) {
++        autoparser::generation_params probe;
++        probe.messages              = json::array({ { { "role", "user" }, { "content", "x" } } });
++        probe.add_generation_prompt = true;
++        probe.enable_thinking       = false;
++        try {
++            compact_think = string_ends_with(common_chat_template_generation_prompt(tmpl, probe), "<think></think>");
++        } catch (const std::exception &) {
++            // a template that cannot render without thinking keeps the default layout
++        }
++    }
++
+     if (supports_reasoning) {
+         data.thinking_start_tag = "<think>";
+         // Support both </think> and <tool_call> as reasoning end sequences.
+         // The newline variant comes first so it is included in the forced message
+         // <function= is omitted, as it is a workaround for Qwen3-Coder which is not a thinking model
+         data.thinking_end_tags = { "\n</think>", "</think>", "<tool_call>" };
++        if (compact_think) {
++            data.thinking_end_tags = { "</think>", "<tool_call>" };
++        }
+         data.preserved_tokens.insert(data.preserved_tokens.end(), { "<think>", "</think>" });
+     }
+ 
+@@ -33,6 +51,7 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
+         { COMMON_CHAT_ROLE_ASSISTANT, "<|im_start|>assistant"             },
+         { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>user\n<tool_response>" }, // Qwen3-Coder, Qwen3.5, Nemotron Nano 3
+         { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>tool_response"         }, // StepFun-3.5-Flash
++        { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>tool\n"                }, // Qwen4
+         { COMMON_CHAT_ROLE_USER,      "<|im_start|>user"                  },
+         { COMMON_CHAT_ROLE_SYSTEM,    "<|im_start|>system"                },
+     };
+@@ -47,9 +66,9 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
+ 
+         data.generation_prompt = GEN_PREFIX;
+         if (supports_reasoning) {
+-            data.generation_prompt += "<think>\n" + msg.reasoning_content;
++            data.generation_prompt += (compact_think ? "<think>" : "<think>\n") + msg.reasoning_content;
+             if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
+-                data.generation_prompt += "\n</think>\n\n";
++                data.generation_prompt += compact_think ? "</think>" : "\n</think>\n\n";
+             }
+         }
+         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index d2717def..719565fa 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -4175,6 +4175,7 @@ static void ggml_backend_sched_prime_moe_cache(ggml_backend_sched_t sched, struc
+     sched->moe_cache_primed = true;
+ 
+     std::vector<const ggml_tensor *> experts;
++    std::unordered_set<const void *> seen_expert_data;
+     size_t slot_bytes = 0;
+     int n_mmid = 0;
+     ggml_backend_buffer_type_t gpu_buft = ggml_backend_get_default_buffer_type(sched->backends[0]);
+@@ -4189,6 +4190,9 @@ static void ggml_backend_sched_prime_moe_cache(ggml_backend_sched_t sched, struc
+         if (!w || !ids || !w->buffer || !w->data || !ggml_backend_buffer_is_host(w->buffer)) {
+             continue;
+         }
++        if (!seen_expert_data.insert(w->data).second) {
++            continue;
++        }
+         experts.push_back(node);
+         if (!ggml_backend_buft_is_host(gpu_buft)) {
+             // the size ggml_backend_sched_prefetch_init asks (a packed layer's expert tensor: its experts at their step,
+diff --git a/src/llama-adapter.cpp b/src/llama-adapter.cpp
+index 094d2ded..8c1884b1 100644
+--- a/src/llama-adapter.cpp
++++ b/src/llama-adapter.cpp
+@@ -8,6 +8,7 @@
+ #include <cassert>
+ #include <cerrno>
+ #include <cstring>
++#include <cstdlib>
+ #include <sstream>
+ #include <stdexcept>
+ 
+@@ -24,7 +25,18 @@ ggml_tensor * llama_adapter_cvec::tensor_for(int il) const {
+ ggml_tensor * llama_adapter_cvec::apply_to(ggml_context * ctx, ggml_tensor * cur, int  il) const {
+     ggml_tensor * layer_dir = tensor_for(il);
+     if (layer_dir != nullptr) {
+-        cur = ggml_add(ctx, cur, layer_dir);
++        static const bool project = []() {
++            const char * env = std::getenv("LLAMA_CVEC_PROJECT");
++            return env && std::atoi(env) != 0;
++        }();
++        if (project) {
++            // Orthogonal projection: h = h - (h . r) * r
++            ggml_tensor * dot  = ggml_mul_mat(ctx, layer_dir, cur);
++            ggml_tensor * proj = ggml_mul(ctx, ggml_repeat(ctx, dot, cur), layer_dir);
++            cur = ggml_sub(ctx, cur, proj);
++        } else {
++            cur = ggml_add(ctx, cur, layer_dir);
++        }
+     }
+ 
+     return cur;
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 9fc1b840..f88e5861 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -4012,6 +4012,9 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
+         // and clears part of them at each graph: 3.4 GiB of RAM more at -ub 32768 than at 9536. Another slice size
+         // (LLAMA_QSA_ATT_SLICE) keeps the bound below
+         res = 32u * model.n_tensors() + n_tokens * 2;
++        if (model.hparams.n_layer_loop > 0 && model.hparams.n_layer() > 0) {
++            res = res * (model.hparams.n_layer() + model.hparams.n_layer_loop) / model.hparams.n_layer() + 4096u;
++        }
+     } else if (model.arch == LLM_ARCH_QWEN3NEXT ||
+         model.arch == LLM_ARCH_KIMI_LINEAR ||
+         model.arch == LLM_ARCH_BAILINGMOE3 ||
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 9f502b34..352660bf 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1736,6 +1736,15 @@ ggml_tensor * llm_graph_context::build_lora_mm(
+         res = ggml_mul(ctx0, res, w_s);
+     }
+ 
++    if (loop_lora) {
++        const auto it = loop_lora->find(w);
++        if (it != loop_lora->end()) {
++            // B (A x), the scale and the per-pass gate folded into B by the converter
++            ggml_tensor * ab = ggml_mul_mat(ctx0, it->second.second, ggml_mul_mat(ctx0, it->second.first, cur));
++            res = ggml_add(ctx0, res, ab);
++        }
++    }
++
+     for (const auto & lora : *loras) {
+         llama_adapter_lora_weight * lw = lora.first->get_weight(w);
+         if (lw == nullptr) {
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 0ed66fb1..112b4572 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -13,6 +13,7 @@
+ #include <cstdint>
+ #include <cstdlib>
+ #include <vector>
++#include <unordered_map>
+ #include <memory>
+ #include <set>
+ #include <functional>
+@@ -1030,6 +1031,9 @@ struct llm_graph_qkv {
+ // dequantized where they are read
+ bool llama_embd_raw_rows(const ggml_tensor * table);
+ 
++// looped adapter (llama_loop_adapter): a layer's LoRA pairs by base weight, A {in, r} and B {r, out}, B pre-scaled
++using llama_loop_lora_map = std::unordered_map<const ggml_tensor *, std::pair<ggml_tensor *, ggml_tensor *>>;
++
+ struct llm_graph_context {
+     const llm_arch arch;
+ 
+@@ -1073,6 +1077,9 @@ struct llm_graph_context {
+ 
+     const llama_adapter_cvec     * cvec;
+     const llama_adapter_loras    * loras;
++
++    // the looped adapter's LoRAs of the layer being built (set by the graph around a layer, read by build_lora_mm)
++    const llama_loop_lora_map * loop_lora = nullptr;
+     const llama_memory_context_i * mctx;
+     const llama_cross            * cross;
+ 
+diff --git a/src/llama-hparams.cpp b/src/llama-hparams.cpp
+index b83f45ba..fe20d63a 100644
+--- a/src/llama-hparams.cpp
++++ b/src/llama-hparams.cpp
+@@ -48,7 +48,7 @@ bool llama_hparams::is_swa_any() const {
+ }
+ 
+ uint32_t llama_hparams::n_head(uint32_t il) const {
+-    if (il < n_layer_all) {
++    if (il < n_layer_all + n_layer_loop) {
+         return n_head_arr[il];
+     }
+ 
+@@ -56,7 +56,7 @@ uint32_t llama_hparams::n_head(uint32_t il) const {
+ }
+ 
+ uint32_t llama_hparams::n_head_kv(uint32_t il) const {
+-    if (il < n_layer_all) {
++    if (il < n_layer_all + n_layer_loop) {
+         return n_head_kv_arr[il];
+     }
+ 
+@@ -64,7 +64,7 @@ uint32_t llama_hparams::n_head_kv(uint32_t il) const {
+ }
+ 
+ uint32_t llama_hparams::n_ff(uint32_t il) const {
+-    if (il < n_layer_all) {
++    if (il < n_layer_all + n_layer_loop) {
+         return n_ff_arr[il];
+     }
+ 
+@@ -72,7 +72,7 @@ uint32_t llama_hparams::n_ff(uint32_t il) const {
+ }
+ 
+ uint32_t llama_hparams::n_ff_exp(uint32_t il) const {
+-    if (il < n_layer_all) {
++    if (il < n_layer_all + n_layer_loop) {
+         return n_ff_exp_arr[il];
+     }
+ 
+@@ -80,7 +80,7 @@ uint32_t llama_hparams::n_ff_exp(uint32_t il) const {
+ }
+ 
+ uint32_t llama_hparams::n_expert_used(uint32_t il) const {
+-    if (il < n_layer_all) {
++    if (il < n_layer_all + n_layer_loop) {
+         return n_expert_used_arr[il];
+     }
+ 
+@@ -108,7 +108,7 @@ uint32_t llama_hparams::n_gqa(uint32_t il) const {
+ }
+ 
+ uint32_t llama_hparams::n_rot(uint32_t il) const {
+-    if (il < n_layer_all) {
++    if (il < n_layer_all + n_layer_loop) {
+         return is_swa(il) ? n_rot_swa : n_rot_full;
+     }
+ 
+@@ -138,7 +138,7 @@ uint32_t llama_hparams::n_embd_out() const {
+ }
+ 
+ uint32_t llama_hparams::n_embd_head_k(uint32_t il) const {
+-    if (il < n_layer_all) {
++    if (il < n_layer_all + n_layer_loop) {
+         return is_swa(il) ? n_embd_head_k_swa : n_embd_head_k_full;
+     }
+ 
+@@ -146,7 +146,7 @@ uint32_t llama_hparams::n_embd_head_k(uint32_t il) const {
+ }
+ 
+ uint32_t llama_hparams::n_embd_head_v(uint32_t il) const {
+-    if (il < n_layer_all) {
++    if (il < n_layer_all + n_layer_loop) {
+         return is_swa(il) ? n_embd_head_v_swa : n_embd_head_v_full;
+     }
+ 
+@@ -258,7 +258,7 @@ uint32_t llama_hparams::n_embd_s() const {
+ }
+ 
+ bool llama_hparams::is_recr(uint32_t il) const {
+-    if (il < n_layer_all) {
++    if (il < n_layer_all + n_layer_loop) {
+         return is_recr_impl[il];
+     }
+ 
+@@ -275,7 +275,7 @@ uint32_t llama_hparams::ple_conv_state() const {
+ }
+ 
+ bool llama_hparams::is_ple(uint32_t il) const {
+-    if (il < n_layer_all) {
++    if (il < n_layer_all + n_layer_loop) {
+         return is_ple_impl[il];
+     }
+ 
+@@ -288,7 +288,7 @@ uint32_t llama_hparams::n_pos_per_embd() const {
+ }
+ 
+ bool llama_hparams::is_swa(uint32_t il) const {
+-    if (il < n_layer_all) {
++    if (il < n_layer_all + n_layer_loop) {
+         return is_swa_impl[il];
+     }
+ 
+@@ -338,7 +338,7 @@ bool llama_hparams::has_rope(uint32_t il) const {
+         return false;
+     }
+ 
+-    if (il < n_layer_all) {
++    if (il < n_layer_all + n_layer_loop) {
+         return rope_pattern[il] != 0;
+     }
+ 
+diff --git a/src/llama-hparams.h b/src/llama-hparams.h
+index ab95cd73..fd472c33 100644
+--- a/src/llama-hparams.h
++++ b/src/llama-hparams.h
+@@ -74,6 +74,11 @@ struct llama_hparams {
+     uint32_t n_layer_nextn = 0;
+     uint32_t n_layer_decision = 0; // trailing blocks that form the decision head
+ 
++    // looped adapter (--loop-adapter / LLAMA_LOOP_ADAPTER, qwen4exp): n_layer_loop virtual layers appended after
++    // n_layer_all, layer n_layer_all + i a second pass of layer loop_core_start + i: the same weights, its own memory
++    uint32_t n_layer_loop    = 0;
++    uint32_t loop_core_start = 0;
++
+     // granite-switch: index of the single-head "router" KV layer that encodes
+     // per-token adapter selection. -1 when the model has no such layer.
+     int32_t  router_layer = -1;
+@@ -487,6 +492,13 @@ struct llama_hparams {
+     // number of effective layers (excludes nextn layers)
+     uint32_t n_layer() const;
+ 
++    // layers with memory: the trunk and the looped adapter's virtual layers, the nextn layers between them excluded
++    uint32_t n_layer_mem() const { return n_layer_all + n_layer_loop; }
++    bool is_loop_virtual(uint32_t il) const { return il >= n_layer_all && il < n_layer_all + n_layer_loop; }
++    bool is_trunk_mem(uint32_t il) const { return il < n_layer() || is_loop_virtual(il); }
++    // the recurrent memory's layer range: the trunk, or everything up to the virtual layers with a loop
++    uint32_t n_layer_recr() const { return n_layer_loop ? n_layer_mem() : n_layer(); }
++
+     // note that this function uses different SWA parameters from those in the hparams
+     // note: inlined on purpose for performance reasons
+     // TODO: think of a better place for this function
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 96605de7..8852ced8 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -99,7 +99,7 @@ llama_kv_cache::llama_kv_cache(
+ 
+     GGML_ASSERT(kv_size % n_pad == 0);
+ 
+-    const uint32_t n_layer = hparams.n_layer_all;
++    const uint32_t n_layer = hparams.n_layer_mem();
+ 
+     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
+     struct ggml_backend_buft_comparator {
+diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
+index 3c6a9e0d..ecbe6b33 100644
+--- a/src/llama-memory-recurrent.cpp
++++ b/src/llama-memory-recurrent.cpp
+@@ -26,7 +26,7 @@ llama_memory_recurrent::llama_memory_recurrent(
+                  uint32_t   n_seq_max,
+                  uint32_t   n_rs_seq,
+     const layer_filter_cb & filter) : hparams(model.hparams), n_seq_max(n_seq_max) {
+-    const int32_t n_layer = hparams.n_layer();
++    const int32_t n_layer = hparams.n_layer_recr();
+ 
+     head = 0;
+     size = mem_size;
+@@ -979,7 +979,7 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
+ 
+ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const {
+     const uint32_t s_trans = 0;
+-    const uint32_t n_layer = hparams.n_layer();
++    const uint32_t n_layer = hparams.n_layer_recr();
+ 
+     io.write(&s_trans, sizeof(s_trans));
+     io.write(&n_layer, sizeof(n_layer));
+@@ -1188,8 +1188,8 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
+     io.read(&s_trans, sizeof(s_trans));
+     io.read(&n_layer, sizeof(n_layer));
+ 
+-    if (n_layer != hparams.n_layer()) {
+-        LLAMA_LOG_ERROR("%s: mismatched layer count (%u instead of %u)\n", __func__, n_layer, hparams.n_layer());
++    if (n_layer != hparams.n_layer_recr()) {
++        LLAMA_LOG_ERROR("%s: mismatched layer count (%u instead of %u)\n", __func__, n_layer, hparams.n_layer_recr());
+         return false;
+     }
+     if (cell_count > size) {
+@@ -1351,7 +1351,7 @@ void llama_memory_recurrent::state_clear(llama_seq_id seq_id, uint32_t cell_head
+         return;
+     }
+ 
+-    const uint32_t n_layer = hparams.n_layer();
++    const uint32_t n_layer = hparams.n_layer_recr();
+ 
+     for (uint32_t il = 0; il < n_layer; ++il) {
+         if (r_l[il] != nullptr) {
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 54eb2d51..a340e4b1 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1,4 +1,5 @@
+ #include "llama-model.h"
++#include "gguf.h"
+ 
+ #include "llama-arch.h"
+ #include "llama-ext.h"
+@@ -2130,9 +2131,299 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         }
+     }
+ 
++    // the target only: an MTP-only file (the draft head, a model of its own) has no trunk to loop
++    if (const char * la = getenv("LLAMA_LOOP_ADAPTER"); la && *la && arch == LLM_ARCH_QWEN4EXP && hparams.n_layer() > 0 &&
++            !layers.empty() && layers[0].hc_attn_norm != nullptr) {
++        load_loop_adapter(la);
++    }
++
+     return true;
+ }
+ 
++llama_loop_adapter::~llama_loop_adapter() {
++    if (buf) {
++        ggml_backend_buffer_free(buf);
++    }
++    if (alias_ctx) {
++        ggml_free(alias_ctx);
++    }
++    if (ctx) {
++        ggml_free(ctx);
++    }
++}
++
++// research/looped-flash-next/convert-adapter.py writes the file: the folded T=2 adapter of
++// alesha-pro/Looped-Qwen3.8-Flash-Next with Avalon's tensor names and V-head order
++void llama_model_base::load_loop_adapter(const char * path) {
++    if (arch != LLM_ARCH_QWEN4EXP) {
++        throw std::runtime_error("LLAMA_LOOP_ADAPTER: only qwen4exp models take a looped adapter");
++    }
++
++    auto la = std::make_unique<llama_loop_adapter>();
++
++    gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ &la->ctx };
++    gguf_context * g = gguf_init_from_file(path, gp);
++    if (!g) {
++        throw std::runtime_error(format("LLAMA_LOOP_ADAPTER: cannot read %s", path));
++    }
++    const auto u32 = [&](const char * key) -> uint32_t {
++        const int64_t k = gguf_find_key(g, key);
++        if (k < 0) {
++            throw std::runtime_error(format("LLAMA_LOOP_ADAPTER: %s has no %s", path, key));
++        }
++        return gguf_get_val_u32(g, k);
++    };
++    la->core_start = u32("loop.core_start");
++    la->core_end   = u32("loop.core_end");
++    la->passes     = u32("loop.passes");
++    {
++        const int64_t k = gguf_find_key(g, "loop.eps");
++        la->eps = k >= 0 ? gguf_get_val_f32(g, k) : 1e-6f;
++    }
++    {
++        const int64_t k = gguf_find_key(g, "loop.s_hat_rms_match");
++        la->s_hat_rms_match = k >= 0 && gguf_get_val_u32(g, k) != 0;
++    }
++    {
++        const int64_t k = gguf_find_key(g, "loop.delta_rms_match");
++        la->delta_rms_match = k >= 0 && gguf_get_val_u32(g, k) != 0;
++    }
++    {
++        const int64_t k = gguf_find_key(g, "loop.cd_omega");
++        la->cd_omega = k >= 0 ? gguf_get_val_f32(g, k) : 0.0f;
++    }
++    if (const char * env_omega = getenv("LLAMA_LOOP_CD_OMEGA"); env_omega && *env_omega) {
++        la->cd_omega = std::strtof(env_omega, nullptr);
++    }
++    if (const char * env_ref = getenv("LLAMA_LOOP_CD_REF"); env_ref && *env_ref) {
++        la->cd_ref_prev = (std::string(env_ref) == "prev");
++    }
++    const uint32_t n_core  = la->core_end > la->core_start ? la->core_end - la->core_start : 0;
++    const uint32_t n_extra = la->passes >= 2 ? la->passes - 1 : 0;
++    const uint32_t n_virt  = n_extra * n_core;
++    if (la->passes < 2 || n_core == 0 || la->core_end > hparams.n_layer() ||
++            u32("loop.n_embd") != hparams.n_embd || u32("loop.hc") != hparams.dsv4_hc_mult ||
++            hparams.n_layer_all + n_virt > LLAMA_MAX_LAYERS) {
++        throw std::runtime_error(format("LLAMA_LOOP_ADAPTER: %s does not fit this model (core [%u, %u), T=%u)", path,
++                la->core_start, la->core_end, la->passes));
++    }
++    for (uint32_t il = 0; il < la->core_end; ++il) {
++        if (hparams.is_ple(il) && il >= la->core_start) {
++            throw std::runtime_error("LLAMA_LOOP_ADAPTER: a PLE layer inside the looped core");
++        }
++    }
++
++    // the adapter's weights on the core's device
++    ggml_backend_dev_t dev = pimpl->dev_layer.at(la->core_start).dev;
++    la->buf = ggml_backend_alloc_ctx_tensors_from_buft(la->ctx, ggml_backend_dev_buffer_type(dev));
++    if (!la->buf) {
++        gguf_free(g);
++        throw std::runtime_error("LLAMA_LOOP_ADAPTER: cannot allocate the adapter's buffer");
++    }
++    {
++        FILE * f = fopen(path, "rb");
++        if (!f) {
++            gguf_free(g);
++            throw std::runtime_error(format("LLAMA_LOOP_ADAPTER: cannot open %s", path));
++        }
++        std::vector<uint8_t> data;
++        const size_t base = gguf_get_data_offset(g);
++        for (int64_t i = 0; i < gguf_get_n_tensors(g); ++i) {
++            ggml_tensor * t = ggml_get_tensor(la->ctx, gguf_get_tensor_name(g, i));
++            const size_t n = ggml_nbytes(t);
++            data.resize(n);
++            if (fseek(f, (long) (base + gguf_get_tensor_offset(g, i)), SEEK_SET) != 0 || fread(data.data(), 1, n, f) != n) {
++                fclose(f);
++                gguf_free(g);
++                throw std::runtime_error(format("LLAMA_LOOP_ADAPTER: short read of %s", ggml_get_name(t)));
++            }
++            ggml_backend_tensor_set(t, data.data(), 0, n);
++        }
++        fclose(f);
++    }
++    gguf_free(g);
++
++    const auto get = [&](const std::string & name) {
++        ggml_tensor * t = ggml_get_tensor(la->ctx, name.c_str());
++        if (!t) {
++            throw std::runtime_error(format("LLAMA_LOOP_ADAPTER: missing %s", name.c_str()));
++        }
++        return t;
++    };
++    const auto get_opt = [&](const std::string & name) -> ggml_tensor * {
++        return ggml_get_tensor(la->ctx, name.c_str());
++    };
++
++    la->we.resize(n_extra);
++    la->mix.resize(n_extra);
++    uint32_t n_mixers = 0;
++    for (uint32_t p = 0; p < n_extra; ++p) {
++        const std::string wp = format("loop.p.%u.we.", p);
++        const bool has_p = get_opt(wp + "norm_s") != nullptr;
++        const std::string wpre = (has_p || p > 0) ? wp : "loop.we.";
++        auto & w = la->we[p];
++        w.norm_s = get(wpre + "norm_s");
++        w.norm_a = get(wpre + "norm_a");
++        w.gs     = get(wpre + "gs");
++        w.gm     = get(wpre + "gm");
++        w.a      = get(wpre + "a");
++        w.b      = get(wpre + "b");
++
++        la->mix[p].resize(n_core);
++        for (uint32_t i = 0; i < n_core; ++i) {
++            const std::string mp = format("loop.p.%u.mix.%u.", p, i);
++            const std::string mpre = (get_opt(mp + "norm") != nullptr || p > 0) ? mp : format("loop.mix.%u.", i);
++            if (ggml_tensor * mn = get_opt(mpre + "norm")) {
++                auto & m = la->mix[p][i];
++                m.norm = mn;
++                m.g    = get(mpre + "g");
++                m.dk   = get(mpre + "dk");
++                m.a    = get(mpre + "a");
++                m.b    = get(mpre + "b");
++                ++n_mixers;
++            }
++        }
++    }
++
++    // the virtual layers: hparams and weights of their source layer, memory of their own
++    const uint32_t n_all = hparams.n_layer_all;
++    for (uint32_t p = 0; p < n_extra; ++p) {
++        for (uint32_t i = 0; i < n_core; ++i) {
++            const uint32_t v = n_all + p * n_core + i, src = la->core_start + i;
++            hparams.n_head_arr[v]             = hparams.n_head_arr[src];
++            hparams.n_head_kv_arr[v]          = hparams.n_head_kv_arr[src];
++            hparams.n_ff_arr[v]               = hparams.n_ff_arr[src];
++            hparams.n_ff_exp_arr[v]           = hparams.n_ff_exp_arr[src];
++            hparams.n_expert_used_arr[v]      = hparams.n_expert_used_arr[src];
++            hparams.rope_pattern[v]           = hparams.rope_pattern[src];
++            hparams.is_swa_impl[v]            = hparams.is_swa_impl[src];
++            hparams.is_recr_impl[v]           = hparams.is_recr_impl[src];
++            hparams.is_indexer_full_impl[v]   = hparams.is_indexer_full_impl[src];
++            hparams.dsv4_compress_ratios[v]   = hparams.dsv4_compress_ratios[src];
++            hparams.swiglu_clamp_exp[v]       = hparams.swiglu_clamp_exp[src];
++            hparams.swiglu_clamp_shexp[v]     = hparams.swiglu_clamp_shexp[src];
++            hparams.is_ple_impl[v]            = false;
++        }
++    }
++    hparams.n_layer_loop    = n_virt;
++    hparams.loop_core_start = la->core_start;
++    layers.resize(hparams.n_layer_mem());
++    pimpl->dev_layer.resize(hparams.n_layer_mem());
++    // Distinct ggml_tensor headers for host-resident MoE expert weights on virtual layers, sharing the exact same
++    // data/buffer pointers (0 extra RAM, shared MoE cache hits by host_base) so ggml_backend_sched gives each pass
++    // its own short-lived staging copy instead of keeping all 16 core layers' ~8.6 GiB experts live across passes.
++    {
++        struct ggml_init_params ap = {
++            /*.mem_size   =*/ (size_t) (n_virt * 8 + 16) * ggml_tensor_overhead(),
++            /*.mem_buffer =*/ nullptr,
++            /*.no_alloc   =*/ true,
++        };
++        la->alias_ctx = ggml_init(ap);
++    }
++    const auto alias_host_weight = [&](ggml_tensor * orig) -> ggml_tensor * {
++        if (!orig || !orig->buffer || !ggml_backend_buffer_is_host(orig->buffer)) {
++            return orig;
++        }
++        ggml_tensor * a = ggml_dup_tensor(la->alias_ctx, orig);
++        for (int d = 0; d < GGML_MAX_DIMS; ++d) {
++            a->nb[d] = orig->nb[d];
++        }
++        ggml_set_name(a, orig->name);
++        a->buffer = orig->buffer;
++        a->data   = orig->data;
++        return a;
++    };
++    for (uint32_t p = 0; p < n_extra; ++p) {
++        for (uint32_t i = 0; i < n_core; ++i) {
++            const uint32_t v = n_all + p * n_core + i, src = la->core_start + i;
++            layers[v]           = layers[src];
++            pimpl->dev_layer[v] = pimpl->dev_layer[src];
++            layers[v].ffn_gate_exps    = alias_host_weight(layers[src].ffn_gate_exps);
++            layers[v].ffn_up_exps      = alias_host_weight(layers[src].ffn_up_exps);
++            layers[v].ffn_down_exps    = alias_host_weight(layers[src].ffn_down_exps);
++            layers[v].ffn_gate_up_exps = alias_host_weight(layers[src].ffn_gate_up_exps);
++        }
++    }
++
++    // the LoRAs, keyed by the base weight they add to
++    const auto field = [](llama_layer & l, const std::string & f) -> ggml_tensor * {
++        if (f == "wqkv")           return l.wqkv;
++        if (f == "wqkv_gate")      return l.wqkv_gate;
++        if (f == "ssm_alpha")      return l.ssm_alpha;
++        if (f == "ssm_beta")       return l.ssm_beta;
++        if (f == "ssm_out")        return l.ssm_out;
++        if (f == "wq")             return l.wq;
++        if (f == "wk")             return l.wk;
++        if (f == "wv")             return l.wv;
++        if (f == "wo")             return l.wo;
++        if (f == "ffn_gate_inp")   return l.ffn_gate_inp;
++        if (f == "ffn_gate_shexp") return l.ffn_gate_shexp;
++        if (f == "ffn_up_shexp")   return l.ffn_up_shexp;
++        if (f == "ffn_down_shexp") return l.ffn_down_shexp;
++        throw std::runtime_error("LLAMA_LOOP_ADAPTER: unknown LoRA target " + f);
++    };
++    la->lora.resize(hparams.n_layer_mem());
++    uint32_t n_lora = 0;
++    for (ggml_tensor * t = ggml_get_first_tensor(la->ctx); t; t = ggml_get_next_tensor(la->ctx, t)) {
++        // loop.core.<i>.<field>.a | loop.p.<p>.core.<i>.<field>.a | loop.coda.<j>.<field>.a
++        const std::string name = ggml_get_name(t);
++        if (name.size() < 2 || name.substr(name.size() - 2) != ".a") {
++            continue;
++        }
++        uint32_t il = 0;
++        std::string f;
++        if (name.rfind("loop.core.", 0) == 0) {
++            const size_t p0 = 10, p1 = name.find('.', p0);
++            const uint32_t idx = (uint32_t) std::stoul(name.substr(p0, p1 - p0));
++            f = name.substr(p1 + 1, name.size() - 2 - (p1 + 1));
++            if (idx >= n_core) {
++                throw std::runtime_error("LLAMA_LOOP_ADAPTER: LoRA outside core: " + name);
++            }
++            il = n_all + idx;
++        } else if (name.rfind("loop.p.", 0) == 0 && name.find(".core.") != std::string::npos) {
++            const size_t pp0 = 7, pp1 = name.find('.', pp0);
++            const uint32_t pidx = (uint32_t) std::stoul(name.substr(pp0, pp1 - pp0));
++            const size_t cpos = name.find(".core.", pp1);
++            const size_t p0 = cpos + 6, p1 = name.find('.', p0);
++            const uint32_t idx = (uint32_t) std::stoul(name.substr(p0, p1 - p0));
++            f = name.substr(p1 + 1, name.size() - 2 - (p1 + 1));
++            if (pidx >= n_extra || idx >= n_core) {
++                throw std::runtime_error("LLAMA_LOOP_ADAPTER: LoRA outside core/pass: " + name);
++            }
++            il = n_all + pidx * n_core + idx;
++        } else if (name.rfind("loop.coda.", 0) == 0) {
++            const size_t p0 = 10, p1 = name.find('.', p0);
++            const uint32_t idx = (uint32_t) std::stoul(name.substr(p0, p1 - p0));
++            f = name.substr(p1 + 1, name.size() - 2 - (p1 + 1));
++            il = la->core_end + idx;
++            if (il >= hparams.n_layer()) {
++                throw std::runtime_error("LLAMA_LOOP_ADAPTER: LoRA outside coda: " + name);
++            }
++        } else {
++            continue;
++        }
++        ggml_tensor * w = field(layers[il], f);
++        ggml_tensor * a = t;
++        ggml_tensor * b = get(name.substr(0, name.size() - 1) + "b");
++        if (!w) {
++            throw std::runtime_error(format("LLAMA_LOOP_ADAPTER: layer %u has no %s (a fused GGUF?)", il, f.c_str()));
++        }
++        if (a->ne[0] != w->ne[0] || b->ne[0] != a->ne[1] || b->ne[1] != w->ne[1]) {
++            throw std::runtime_error(format("LLAMA_LOOP_ADAPTER: %s: A {%lld, %lld} B {%lld, %lld} vs weight {%lld, %lld}",
++                    name.c_str(), (long long) a->ne[0], (long long) a->ne[1], (long long) b->ne[0], (long long) b->ne[1],
++                    (long long) w->ne[0], (long long) w->ne[1]));
++        }
++        la->lora[il][w] = { a, b };
++        ++n_lora;
++    }
++
++    LLAMA_LOG_INFO("%s: looped adapter %s: T=%u, core [%u, %u) as layers [%u, %u), %u mixers, %u LoRAs, s_hat_rms=%d, delta_rms=%d, cd_omega=%.3f (%s), %.1f MiB on %s\n",
++            __func__, path, la->passes, la->core_start, la->core_end, n_all, n_all + n_virt, n_mixers, n_lora,
++            (int) la->s_hat_rms_match, (int) la->delta_rms_match, la->cd_omega, la->cd_ref_prev ? "prev" : "first",
++            ggml_backend_buffer_get_size(la->buf) / 1048576.0, ggml_backend_dev_name(dev));
++    loop = std::move(la);
++}
++
+ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
+     const buft_list_t * buft_list_layer = nullptr;
+     if (tn.bid != -1) {
+@@ -2883,26 +3174,27 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                             return hparams.is_recr(il) && hparams.n_ff(il) == 0;
+                         };
+                     } else if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_MINIMAX_01) {
++                        // is_trunk_mem: the trunk plus the looped adapter's virtual layers (hparams.n_layer_loop)
+                         filter_attn = [&](uint32_t il) {
+-                            return il < hparams.n_layer() && !hparams.is_recr(il);
++                            return hparams.is_trunk_mem(il) && !hparams.is_recr(il);
+                         };
+                         filter_recr = [&](uint32_t il) {
+-                            return il < hparams.n_layer() && hparams.is_recr(il);
++                            return hparams.is_trunk_mem(il) && hparams.is_recr(il);
+                         };
+ 
+                         if (arch == LLM_ARCH_QWEN4EXP && hparams.indexer_head_size > 0) {
+                             // QSA runs on the dense-attention layers only
+                             filter_idx = [&](uint32_t il) {
+-                                return il < hparams.n_layer() && !hparams.is_recr(il);
++                                return hparams.is_trunk_mem(il) && !hparams.is_recr(il);
+                             };
+                         }
+ 
+                         // the MTP draft context holds the MTP block alone: its attention and indexer, no recurrent layer
+                         if (arch == LLM_ARCH_QWEN4EXP && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+-                            filter_attn = [&](uint32_t il) { return il >= hparams.n_layer(); };
++                            filter_attn = [&](uint32_t il) { return il >= hparams.n_layer() && il < hparams.n_layer_all; };
+                             filter_recr = [&](uint32_t)    { return false; };
+                             if (filter_idx) {
+-                                filter_idx = [&](uint32_t il) { return il >= hparams.n_layer(); };
++                                filter_idx = [&](uint32_t il) { return il >= hparams.n_layer() && il < hparams.n_layer_all; };
+                             }
+                         }
+ 
+diff --git a/src/llama-model.h b/src/llama-model.h
+index f0da1a3c..1bb8e705 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -639,6 +639,51 @@ struct llama_prec_policy {
+     void load(llama_model_loader & ml, const llama_model & model);
+ };
+ 
++// Looped adapter (alesha-pro v3 & sliderforthewin Open-Channel v4, qwen4exp): extra passes (T >= 2) over the core
++// layers [core_start, core_end) with their own memory (hparams.n_layer_loop = (T - 1) * (core_end - core_start)
++// virtual layers), each pass entered through a workspace gate, optional sparse/dense cross-pass mixers, optional
++// LoRAs, and optional LoopCD-Hidden extrapolation before the coda.
++struct llama_loop_adapter {
++    uint32_t core_start      = 0;
++    uint32_t core_end        = 0;
++    uint32_t passes          = 0;
++    float    eps             = 1e-6f;
++    bool     s_hat_rms_match = false;
++    bool     delta_rms_match = false;
++    float    cd_omega        = 0.0f;
++    bool     cd_ref_prev     = false;
++
++    struct entry {
++        ggml_tensor * norm_s = nullptr;
++        ggml_tensor * norm_a = nullptr;
++        ggml_tensor * gs     = nullptr; // tanh already applied
++        ggml_tensor * gm     = nullptr; // tanh applied if delta_rms_match
++        ggml_tensor * a      = nullptr; // {2*hc*n_embd, rank}
++        ggml_tensor * b      = nullptr; // {rank, hc*n_embd}
++    };
++
++    struct mixer {
++        ggml_tensor * norm = nullptr; // nullptr = no mixer at this core layer
++        ggml_tensor * g    = nullptr;
++        ggml_tensor * dk   = nullptr;
++        ggml_tensor * a    = nullptr;
++        ggml_tensor * b    = nullptr;
++    };
++
++    // indexed by extra pass p in [0, passes - 1)
++    std::vector<entry>              we;
++    std::vector<std::vector<mixer>> mix;
++
++    // by layer index, size hparams.n_layer_mem(): the virtual layers' and the coda layers' LoRAs
++    std::vector<llama_loop_lora_map> lora;
++
++    ggml_context          * ctx       = nullptr;
++    ggml_context          * alias_ctx = nullptr; // distinct ggml_tensor headers for virtual layers' host MoE weights
++    ggml_backend_buffer_t   buf       = nullptr;
++
++    ~llama_loop_adapter();
++};
++
+ struct llama_model {
+     llm_type type = LLM_TYPE_UNKNOWN;
+     llm_arch arch = LLM_ARCH_UNKNOWN;
+@@ -728,6 +773,9 @@ struct llama_model {
+ 
+     std::vector<llama_layer> layers;
+ 
++    // LLAMA_LOOP_ADAPTER=<loop-adapter gguf> (qwen4exp only)
++    std::unique_ptr<llama_loop_adapter> loop;
++
+     //Dense linear projections for SentenceTransformers models like embeddinggemma
+     // For Sentence Transformers models structure see
+     // https://sbert.net/docs/sentence_transformer/usage/custom_models.html#structure-of-sentence-transformer-models
+@@ -873,6 +921,7 @@ struct llama_model_base : public llama_model {
+     void load_hparams(llama_model_loader & ml) override;
+     void load_vocab  (llama_model_loader & ml) override;
+     bool load_tensors(llama_model_loader & ml) override;
++    void load_loop_adapter(const char * path);
+ 
+     // model must define these
+     void load_arch_hparams(llama_model_loader & ml) override = 0;
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index ac74fea8..252b3e2e 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -719,7 +719,8 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
+     // DIAGNOSTIC LLAMA_DFLASH_TAP=mix: a DFlash tap is the layer's attention input after its hc mix (SGLang PR #38642)
+     // instead of the plain mean of the streams (PR #45142, glm5_next)
+     static const bool tap_mix = getenv("LLAMA_DFLASH_TAP") && strcmp(getenv("LLAMA_DFLASH_TAP"), "mix") == 0;
+-    for (int il = il0; il < il1; ++il) {
++    // one layer of the trunk (or of the looped adapter's extra pass: a virtual layer, hparams.n_layer_loop)
++    const auto build_one_layer = [&](const int il) {
+         const bool tap = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
+         if (tap && !tap_mix) {
+             // with a tail (a DFlash draft over a sliding window), the ubatch's last rows only: the others are neither
+@@ -811,9 +812,123 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
+         cb(cur, "ffn_out", il);
+ 
+         res_hc = build_hc_combine(res_hc, cur, inject, il);
++        res_hc = build_cvec(res_hc, il);
+ 
+         // "l_last" is the layer output name that build_cvec and imatrix look for
+         cb(res_hc, "l_last", il);
++    };
++
++    // Looped adapter (LLAMA_LOOP_ADAPTER, llama_loop_adapter): prelude [0, cs), core pass 0 [cs, ce) -> s_0,
++    // then extra passes p = 0 .. T-2 over virtual layers n_layer_all + p * n_core + i, each entered by
++    // HCWorkspaceEntry(anchor, s_prev), optional sparse/dense HCCrossPassMixer(x, s_prev), optional LoopCD-Hidden,
++    // then coda [ce, n_layer). Matches vllm_looped_qwen4_exp (Open-Channel v4 delta_rms_match + v3 compat).
++    const llama_loop_adapter * la = model.loop.get();
++    if (la) {
++        GGML_ASSERT(stage_first && stage_last && "the looped adapter takes no prefill pipeline stages (LLAMA_STAGES=0)");
++        const int cs = (int) la->core_start, ce = (int) la->core_end;
++        const int n_core  = ce - cs;
++        const int n_extra = (int) (la->passes - 1);
++        const int64_t hcd = n_embd * hc;
++        const float eps   = la->eps;
++        const auto grouped_norm = [&](ggml_tensor * x, ggml_tensor * w) {
++            // RMS over each stream of n_embd, then the [n_embd * hc] weight
++            x = ggml_rms_norm(ctx0, ggml_cont(ctx0, x), eps);
++            return ggml_mul(ctx0, x, ggml_reshape_2d(ctx0, w, n_embd, hc));
++        };
++        const auto rms_of = [&](ggml_tensor * x) {
++            return ggml_sqrt(ctx0, ggml_scale_bias(ctx0, ggml_mean(ctx0, ggml_sqr(ctx0, ggml_cont(ctx0, x))), 1.0f, eps));
++        };
++        const auto rms_match = [&](ggml_tensor * src, ggml_tensor * ref) {
++            return ggml_mul(ctx0, src, ggml_div(ctx0, rms_of(ref), rms_of(src)));
++        };
++        const auto low_rank = [&](ggml_tensor * a, ggml_tensor * b, ggml_tensor * x) {
++            return ggml_mul_mat(ctx0, b, ggml_mul_mat(ctx0, a, x));
++        };
++
++        for (int il = 0; il < cs; ++il) {
++            build_one_layer(il);
++        }
++        ggml_tensor * anchor = ggml_cont(ctx0, res_hc);
++        for (int il = cs; il < ce; ++il) {
++            build_one_layer(il);
++        }
++        ggml_tensor * s_0           = ggml_cont(ctx0, res_hc);
++        ggml_tensor * s_prev        = s_0;
++        ggml_tensor * s_penultimate = s_0;
++        cb(s_0, "loop_m0", -1);
++        const int64_t nt    = s_0->ne[2];
++        const int     n_all = (int) hparams.n_layer_all;
++
++        for (int p = 0; p < n_extra; ++p) {
++            if (p == n_extra - 1) {
++                s_penultimate = s_prev;
++            }
++            const auto & we = la->we[p];
++
++            // HCWorkspaceEntry: a + gs * (s_hat - a) + gm * delta_eff
++            ggml_tensor * x;
++            {
++                ggml_tensor * ns    = grouped_norm(s_prev, we.norm_s);
++                ggml_tensor * na    = grouped_norm(anchor, we.norm_a);
++                ggml_tensor * rms_a = rms_of(anchor);
++                ggml_tensor * s_hat = la->s_hat_rms_match
++                    ? ggml_mul(ctx0, ns, ggml_div(ctx0, rms_a, rms_of(ns)))
++                    : ggml_mul(ctx0, ns, rms_a);
++                ggml_tensor * cat   = ggml_concat(ctx0, ggml_reshape_2d(ctx0, ns, hcd, nt), ggml_reshape_2d(ctx0, na, hcd, nt), 0);
++                ggml_tensor * delta = ggml_reshape_3d(ctx0, low_rank(we.a, we.b, cat), n_embd, hc, nt);
++                if (la->delta_rms_match) {
++                    delta = ggml_mul(ctx0, delta, ggml_div(ctx0, rms_a, rms_of(delta)));
++                }
++                ggml_tensor * gs3 = ggml_reshape_2d(ctx0, we.gs, n_embd, hc);
++                ggml_tensor * gm3 = ggml_reshape_2d(ctx0, we.gm, n_embd, hc);
++                x = ggml_add(ctx0, anchor, ggml_mul(ctx0, ggml_sub(ctx0, s_hat, anchor), gs3));
++                x = ggml_add(ctx0, x, ggml_mul(ctx0, delta, gm3));
++                cb(x, "loop_entry", p);
++            }
++
++            for (int i = 0; i < n_core; ++i) {
++                const int v = n_all + p * n_core + i;
++                const auto & m = la->mix[p][i];
++                if (m.norm != nullptr) {
++                    // HCCrossPassMixer: x + dk * x + g * delta_eff
++                    ggml_tensor * u     = ggml_reshape_2d(ctx0, grouped_norm(s_prev, m.norm), hcd, nt);
++                    ggml_tensor * delta = ggml_reshape_3d(ctx0, low_rank(m.a, m.b, u), n_embd, hc, nt);
++                    if (la->delta_rms_match) {
++                        delta = rms_match(delta, x);
++                    }
++                    ggml_tensor * dk3 = ggml_reshape_2d(ctx0, m.dk, n_embd, hc);
++                    ggml_tensor * g3  = ggml_reshape_2d(ctx0, m.g,  n_embd, hc);
++                    x = ggml_add(ctx0, ggml_add(ctx0, x, ggml_mul(ctx0, x, dk3)), ggml_mul(ctx0, delta, g3));
++                    cb(x, "loop_mix", v);
++                }
++                res_hc = x;
++
++                loop_lora = la->lora[v].empty() ? nullptr : &la->lora[v];
++                build_one_layer(v);
++                loop_lora = nullptr;
++                x = res_hc;
++            }
++            s_prev = ggml_cont(ctx0, x);
++        }
++
++        if (la->cd_omega != 0.0f) {
++            ggml_tensor * ref_s = la->cd_ref_prev ? s_penultimate : s_0;
++            ggml_tensor * ext   = ggml_add(ctx0, s_prev, ggml_scale(ctx0, ggml_sub(ctx0, s_prev, ref_s), la->cd_omega));
++            res_hc = rms_match(ext, s_prev);
++            cb(res_hc, "loop_cd", -1);
++        } else {
++            res_hc = s_prev;
++        }
++
++        for (int il = ce; il < (int) n_layer; ++il) {
++            loop_lora = la->lora[il].empty() ? nullptr : &la->lora[il];
++            build_one_layer(il);
++            loop_lora = nullptr;
++        }
++    } else {
++        for (int il = il0; il < il1; ++il) {
++            build_one_layer(il);
++        }
+     }
+ 
+     // "layer n_layer's input": the last layer's output, before the final mixer (a DFlash tap on the final state)
+diff --git a/tools/looped-qwen4/convert-adapter.py b/tools/looped-qwen4/convert-adapter.py
+new file mode 100755
+index 00000000..d9f9e5cb
+--- /dev/null
++++ b/tools/looped-qwen4/convert-adapter.py
+@@ -0,0 +1,158 @@
++#!/usr/bin/env python3
++"""convert-adapter.py — Convert sliderforthewin/Looped-Qwen4-35B-A3B (looped-qwen4-exp-v1)
++ckpt_best.safetensors + ckpt_best.json into a pre-folded multi-pass loop-adapter GGUF
++for Franken-Avalon (patches/avalon-fb78456-loop-v4.patch, LLAMA_LOOP_ADAPTER=...).
++
++Supports any depth T >= 2 (T=2, T=3, T=4, ...) with exact Open-Channel v4 math:
++  - GroupedOnePlusRMSNorm: effective weight = 1.0 + norm.weight
++  - Slot clamping: max_trained_slot = max(0, max_trained_passes - 2)
++  - s_hat_mode == "rms_match" -> loop.s_hat_rms_match = 1
++  - delta_rms_match == True -> loop.delta_rms_match = 1, tanh folded into gs, gm, g, dk
++  - Sparse mixers at mixer_layers (L15, 19, 23, 27)
++  - Zero LoRA stripping (Phase A ckpt has lora_b == 0.0 -> 0 LoRAs emitted)
++
++usage:
++  convert-adapter.py <avalon-checkout> <ckpt_best.safetensors> <out.gguf> --passes 3 [--f32]
++"""
++import argparse
++import json
++import struct
++import sys
++from pathlib import Path
++
++import numpy as np
++
++
++def clamp_slot(idx: int, n_slots: int, max_trained_slot: int) -> int:
++    if n_slots <= 0:
++        return 0
++    cap = min(n_slots - 1, max_trained_slot)
++    return max(0, min(int(idx), cap))
++
++
++def load_safetensors(path: Path) -> dict[str, np.ndarray]:
++    with open(path, "rb") as fh:
++        n = struct.unpack("<Q", fh.read(8))[0]
++        hdr = json.loads(fh.read(n))
++        base = 8 + n
++        data: dict[str, np.ndarray] = {}
++        for k, v in hdr.items():
++            if k == "__metadata__":
++                continue
++            assert v["dtype"] == "F32", (k, v["dtype"])
++            a, b = v["data_offsets"]
++            fh.seek(base + a)
++            data[k] = np.frombuffer(fh.read(b - a), dtype=np.float32).reshape(v["shape"]).copy()
++    return data
++
++
++def main() -> None:
++    ap = argparse.ArgumentParser()
++    ap.add_argument("avalon", type=Path)
++    ap.add_argument("src", type=Path)
++    ap.add_argument("out", type=Path)
++    ap.add_argument("--passes", "-T", type=int, default=3)
++    ap.add_argument("--f32", action="store_true")
++    args = ap.parse_args()
++
++    if args.passes < 2:
++        raise SystemExit("--passes must be >= 2")
++
++    sys.path.insert(0, str(args.avalon / "gguf-py"))
++    import gguf  # noqa: E402
++
++    meta_path = args.src.with_suffix(".json")
++    meta = json.loads(meta_path.read_text(encoding="utf-8"))
++    lc = meta.get("loop_config", meta)
++
++    core_start = int(lc["core_start"])
++    core_end = int(lc["core_end"])
++    hc = int(lc["hc_count"])
++    n_embd = int(lc["hidden_size"])
++    mixer_layers = [int(x) for x in lc["mixer_layers"]]
++    max_trained_passes = int(lc.get("max_trained_passes", 3))
++    max_trained_slot = max(0, max_trained_passes - 2)
++    per_pass = bool(lc.get("per_pass_conditioning", True))
++    s_hat_rms_match = str(lc.get("s_hat_mode", "rms_match")) == "rms_match"
++    delta_rms_match = bool(lc.get("delta_rms_match", True))
++
++    t = load_safetensors(args.src)
++
++    # Verify zero LoRAs
++    max_lb = max((float(np.max(np.abs(v))) for k, v in t.items() if k.endswith(".lora_b")), default=0.0)
++    if max_lb > 0.0:
++        raise SystemExit(f"Unexpected non-zero lora_b (max={max_lb}); this converter expects pure-recurrence Phase A")
++
++    w = gguf.GGUFWriter(str(args.out), "loop-adapter")
++    w.add_string("loop.source", f"sliderforthewin/Looped-Qwen4-35B-A3B {args.src.name} T={args.passes}")
++    w.add_uint32("loop.core_start", core_start)
++    w.add_uint32("loop.core_end", core_end)
++    w.add_uint32("loop.passes", args.passes)
++    w.add_uint32("loop.hc", hc)
++    w.add_uint32("loop.n_embd", n_embd)
++    w.add_float32("loop.eps", 1e-6)
++    w.add_uint32("loop.s_hat_rms_match", 1 if s_hat_rms_match else 0)
++    w.add_uint32("loop.delta_rms_match", 1 if delta_rms_match else 0)
++    w.add_float32("loop.cd_omega", 0.0)
++
++    mat_t = np.float32 if args.f32 else np.float16
++
++    def add(name: str, arr: np.ndarray, mat: bool = False) -> None:
++        arr = np.ascontiguousarray(arr.astype(mat_t if mat else np.float32))
++        if not mat:
++            arr = arr.reshape(-1)
++        w.add_tensor(name, arr)
++
++    n_extra = args.passes - 1
++    we = "workspace_entry"
++    n_slots = t[f"{we}.g_state_pass"].shape[0] if f"{we}.g_state_pass" in t else 0
++
++    for p_idx in range(n_extra):
++        p = p_idx + 1
++        rem_idx = args.passes - 1 - p
++        pi = clamp_slot(p_idx, n_slots, max_trained_slot)
++        ri = clamp_slot(rem_idx, n_slots, max_trained_slot)
++
++        gs = t[f"{we}.g_state_base"].copy()
++        gm = t[f"{we}.g_mix_base"].copy()
++        if per_pass and n_slots > 0:
++            gs = gs + t[f"{we}.g_state_pass"][pi] + t[f"{we}.g_state_rem"][ri]
++            gm = gm + t[f"{we}.g_mix_pass"][pi] + t[f"{we}.g_mix_rem"][ri]
++
++        wp = f"loop.p.{p_idx}.we."
++        add(wp + "norm_s", 1.0 + t[f"{we}.norm_s.weight"])
++        add(wp + "norm_a", 1.0 + t[f"{we}.norm_a.weight"])
++        add(wp + "gs", np.tanh(gs))
++        add(wp + "gm", np.tanh(gm) if delta_rms_match else gm)
++        add(wp + "a", t[f"{we}.entry_a"], mat=True)
++        add(wp + "b", t[f"{we}.entry_b"], mat=True)
++
++        for lid in mixer_layers:
++            offset = lid - core_start
++            mx = f"cross_pass_mixers.{lid}"
++            g = t[f"{mx}.gamma"].copy()
++            dk = t[f"{mx}.delta_kappa"].copy()
++            if per_pass and f"{mx}.gamma_pass" in t:
++                mslots = t[f"{mx}.gamma_pass"].shape[0]
++                mpi = clamp_slot(p_idx, mslots, max_trained_slot)
++                mri = clamp_slot(rem_idx, mslots, max_trained_slot)
++                g = g + t[f"{mx}.gamma_pass"][mpi] + t[f"{mx}.gamma_rem"][mri]
++                dk = dk + t[f"{mx}.dkappa_pass"][mpi] + t[f"{mx}.dkappa_rem"][mri]
++
++            mp = f"loop.p.{p_idx}.mix.{offset}."
++            add(mp + "norm", 1.0 + t[f"{mx}.norm.weight"])
++            add(mp + "g", np.tanh(g) if delta_rms_match else g)
++            add(mp + "dk", np.tanh(dk) if delta_rms_match else dk)
++            add(mp + "a", t[f"{mx}.mix_a"], mat=True)
++            add(mp + "b", t[f"{mx}.mix_b"], mat=True)
++
++    w.write_header_to_file()
++    w.write_kv_data_to_file()
++    w.write_tensors_to_file()
++    w.close()
++    sz_mb = args.out.stat().st_size / (1024 * 1024)
++    print(f"wrote {args.out} ({sz_mb:.2f} MiB): T={args.passes}, core=[{core_start},{core_end}), mixers={mixer_layers}, s_hat_rms={s_hat_rms_match}, delta_rms={delta_rms_match}")
++
++
++if __name__ == "__main__":
++    main()

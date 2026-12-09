@@ -1,1 +1,2 @@
-git+https://github.com/freriadoc/Avalon.git
+git+https://github.com/freriadoc/Avalon.git#78f18d370e8bbecb28cc3ff29ac5606cf317e232
+looped-qwen4.patch
