@@ -2,8 +2,8 @@
 
 export DESTDIR="$1"
 
-# Local fix for freriadoc/Avalon#106 (decode deadlock: hipHostFree inside
-# seq_snapshots_capture). Drop it once upstream carries an equivalent fix.
+# Local patches, if any. There are none right now: the #106 decode deadlock
+# (hipHostFree inside seq_snapshots_capture) is fixed upstream since 71246b3.
 for p in *.patch; do
 	[ -f "$p" ] || continue
 	patch -p1 < "$p"
