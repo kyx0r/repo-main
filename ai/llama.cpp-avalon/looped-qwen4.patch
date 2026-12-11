@@ -98,7 +98,7 @@ index 00000000..b5f393d2
 +- For **`T=2`**, **`T=3` (no LoopCD)**, or **`T=4`**: point `LLAMA_LOOP_ADAPTER` at the corresponding GGUF and unset `LLAMA_LOOP_CD_OMEGA` / `LLAMA_LOOP_CD_REF`.
 +- For **patched-engine `T=1` (no adapter)**: unset `LLAMA_LOOP_ADAPTER` (and `GGML_CUDA_HC_UPMIX`). Note that for strict baseline comparisons against stock Qwen4, compare against an unpatched build of `freriadoc/Avalon` `224c47c`.
 diff --git a/README.md b/README.md
-index acf40e60..e937905a 100644
+index f24e9876..bbf1c347 100644
 --- a/README.md
 +++ b/README.md
 @@ -2,6 +2,8 @@
@@ -245,7 +245,7 @@ index 094d2ded..8c1884b1 100644
  
      return cur;
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 9fc1b840..f88e5861 100644
+index 11b02471..0c845282 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -4012,6 +4012,9 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
@@ -259,7 +259,7 @@ index 9fc1b840..f88e5861 100644
          model.arch == LLM_ARCH_KIMI_LINEAR ||
          model.arch == LLM_ARCH_BAILINGMOE3 ||
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 9f502b34..352660bf 100644
+index 26d31f08..ab6e326d 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -1736,6 +1736,15 @@ ggml_tensor * llm_graph_context::build_lora_mm(
@@ -925,20 +925,20 @@ index f0da1a3c..1bb8e705 100644
      // model must define these
      void load_arch_hparams(llama_model_loader & ml) override = 0;
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index ac74fea8..252b3e2e 100644
+index cc6fa60f..d7c12feb 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
-@@ -719,7 +719,8 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
-     // DIAGNOSTIC LLAMA_DFLASH_TAP=mix: a DFlash tap is the layer's attention input after its hc mix (SGLang PR #38642)
-     // instead of the plain mean of the streams (PR #45142, glm5_next)
-     static const bool tap_mix = getenv("LLAMA_DFLASH_TAP") && strcmp(getenv("LLAMA_DFLASH_TAP"), "mix") == 0;
+@@ -723,7 +723,8 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
+     const bool tap_mix = tap_env && strcmp(tap_env, "mix")  == 0 ? true
+                        : tap_env && strcmp(tap_env, "mean") == 0 ? false
+                        : model.type == LLM_TYPE_35B_A3B;
 -    for (int il = il0; il < il1; ++il) {
 +    // one layer of the trunk (or of the looped adapter's extra pass: a virtual layer, hparams.n_layer_loop)
 +    const auto build_one_layer = [&](const int il) {
          const bool tap = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
          if (tap && !tap_mix) {
              // with a tail (a DFlash draft over a sliding window), the ubatch's last rows only: the others are neither
-@@ -811,9 +812,123 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
+@@ -815,9 +816,123 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
          cb(cur, "ffn_out", il);
  
          res_hc = build_hc_combine(res_hc, cur, inject, il);
