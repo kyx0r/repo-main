@@ -1,0 +1,13 @@
+#!/bin/sh -e
+
+export DESTDIR="$1"
+
+meson setup build \
+    -Dprefix=/usr \
+    -Dsysconfdir=/etc \
+    -Dpython=disabled \
+    -Ddocs=false \
+    -Dtests=false
+
+ninja -C build
+ninja -C build install
