@@ -2,10 +2,7 @@
 
 export DESTDIR="$1"
 
-# Local patches. looped-qwen4.patch is Francesco149/Avalon-looped-qwen4 (branch
-# loop-v4, 264c8cea6) rebased onto the pinned commit: the looped Qwen4 adapter
-# (LLAMA_LOOP_ADAPTER), LoopCD-Hidden, MoE header aliasing for MTP, and the
-# adapter converter. Regenerate it whenever the pin in sources moves.
+# Local patches, if any (none at the moment), applied in name order.
 for p in *.patch; do
 	[ -f "$p" ] || continue
 	patch -p1 < "$p"
@@ -87,9 +84,17 @@ fi
 cmake --build build
 cmake --install build
 
-# Expose the executables as avalon-*. They are moved, not symlinked: the
-# server's router mode re-executes itself via /proc/self/exe, which resolves
-# to the real file either way.
+# Expose the executables as avalon-* (llama-server -> avalon-server, ...).
+# On HIP builds the real binaries stay in $avprefix/bin and /usr/bin gets
+# small launchers that choose the HIP runtime: AMD's experimental HRX
+# (ai/hrx-loom, a drop-in libamdhip64.so.7 kept out of the default library
+# path in /usr/lib/hrx) is LD_PRELOADed when it is installed, as upstream's
+# install.sh launcher does with AVALON_HRX=1. AVALON_HRX=0 goes back to ROCm's
+# runtime (through RPATH), AVALON_HRX=1 makes a missing HRX an error. The
+# server's router mode re-executes itself via /proc/self/exe, which is the
+# real binary and inherits the environment, so it stays on the same runtime.
+hrx_lib=/usr/lib/hrx/libamdhip64.so.7
+
 mkdir -p "$1/usr/bin"
 
 for bin in "$1$avprefix/bin/"*; do
@@ -101,21 +106,32 @@ for bin in "$1$avprefix/bin/"*; do
 		*)        new=avalon-$name ;;
 	esac
 
-	mv -f "$bin" "$1/usr/bin/$new"
+	if [ "$hip" = 1 ]; then
+		sed -e "s|@HRX_LIB@|$hrx_lib|g" -e "s|@BIN@|$avprefix/bin/$name|g" \
+			> "$1/usr/bin/$new" <<'EOF'
+#!/bin/sh
+# llama.cpp-avalon launcher. AVALON_HRX=0: ROCm's HIP runtime, AVALON_HRX=1:
+# AMD's experimental HRX runtime (ai/hrx-loom), unset: HRX when installed.
+hrx=@HRX_LIB@
+case ${AVALON_HRX:-auto} in
+	0) echo "runtime: ROCm (AVALON_HRX=0)" >&2 ;;
+	*)
+		if [ -f "$hrx" ]; then
+			export LD_PRELOAD="$hrx${LD_PRELOAD:+:$LD_PRELOAD}"
+			echo "runtime: HRX ($hrx)" >&2
+		elif [ "$AVALON_HRX" = 1 ]; then
+			echo "AVALON_HRX=1: no $hrx (kiss b hrx-loom && kiss i hrx-loom)" >&2
+			exit 1
+		else
+			echo "runtime: ROCm (no $hrx)" >&2
+		fi
+	;;
+esac
+exec @BIN@ "$@"
+EOF
+		chmod 755 "$1/usr/bin/$new"
+	else
+		mv -f "$bin" "$1/usr/bin/$new"
+	fi
 done
-
-rmdir "$1$avprefix/bin"
-
-# The looped adapter converter (ckpt_best.safetensors -> T=N GGUF). It imports
-# the gguf module from <avalon-checkout>/gguf-py, so ship the matching gguf-py
-# next to it, plus a wrapper that passes that directory as the first argument:
-#   avalon-convert-looped-adapter ckpt_best.safetensors out.gguf --passes 3
-share=$avprefix/share/looped-qwen4
-mkdir -p "$1$share"
-cp -R gguf-py "$1$share/gguf-py"
-find "$1$share" -name __pycache__ -type d -exec rm -rf {} +
-install -m755 tools/looped-qwen4/convert-adapter.py "$1$share/convert-adapter.py"
-
-printf '#!/bin/sh\nexec python3 %s/convert-adapter.py %s "$@"\n' "$share" "$share" \
-	> "$1/usr/bin/avalon-convert-looped-adapter"
-chmod 755 "$1/usr/bin/avalon-convert-looped-adapter"
+[ "$hip" = 1 ] || rmdir "$1$avprefix/bin"
