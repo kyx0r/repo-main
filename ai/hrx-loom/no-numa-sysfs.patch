@@ -1,0 +1,40 @@
+diff --git a/runtime/src/iree/base/threading/affinity.c b/runtime/src/iree/base/threading/affinity.c
+index 184727875f..6db74f65bc 100644
+--- a/runtime/src/iree/base/threading/affinity.c
++++ b/runtime/src/iree/base/threading/affinity.c
+@@ -17,6 +17,7 @@
+ #if defined(IREE_PLATFORM_ANDROID) || defined(IREE_PLATFORM_LINUX)
+ #include <errno.h>
+ #include <sched.h>
++#include <sys/stat.h>
+ 
+ #include "iree/base/internal/sysfs.h"
+ #elif defined(IREE_PLATFORM_WINDOWS)
+@@ -135,8 +136,25 @@ static iree_status_t iree_thread_make_cpu_set_from_node_id(
+                 iree_sysfs_get_root_path(), node_id);
+   char buffer[4096];
+   iree_host_size_t length = 0;
+-  IREE_RETURN_IF_ERROR(
+-      iree_sysfs_read_small_file(path, buffer, sizeof(buffer), &length));
++  iree_status_t read_status =
++      iree_sysfs_read_small_file(path, buffer, sizeof(buffer), &length);
++  if (iree_status_is_not_found(read_status) && node_id == 0) {
++    // Kernels built without CONFIG_NUMA have no /sys/devices/system/node at
++    // all (numa_linux.c already treats that as a single node 0). Node 0 then
++    // contains every online CPU.
++    char node_dir[128];
++    iree_snprintf(node_dir, sizeof(node_dir), "%s/node",
++                  iree_sysfs_get_root_path());
++    struct stat node_dir_stat;
++    if (stat(node_dir, &node_dir_stat) != 0 && errno == ENOENT) {
++      iree_status_ignore(read_status);
++      iree_snprintf(path, sizeof(path), "%s/cpu/online",
++                    iree_sysfs_get_root_path());
++      read_status =
++          iree_sysfs_read_small_file(path, buffer, sizeof(buffer), &length);
++    }
++  }
++  IREE_RETURN_IF_ERROR(read_status);
+   iree_thread_cpu_set_builder_t builder = {
+       .set = out_set,
+       .size = native_size,

@@ -2,6 +2,11 @@
 
 export DESTDIR="$1"
 
+# Source: freriadoc/hrx-system branch avalon-1213, Avalon's HRX build: v0.3.0
+# plus later upstream commits plus SDMA transfer streams
+# (hipHRXStreamCreateTransfer, used by Avalon's ggml-cuda for prompt copies), a
+# settable GPU queue count and one GPU queue by default.
+
 # This box is 2x RX 7900 XTX = Navi 31 = gfx1100 (RDNA3), which Loom lists as
 # "Correctness Broad / Performance Tuned".  Selectors are ';' separated (see
 # BUILDING.md); override for other silicon with KISS_LOOM_AMDGPU_TARGETS, e.g.
@@ -12,20 +17,39 @@ for t in $targets; do
 	tl=${tl:+$tl;}$t
 done
 
+# Kernels without CONFIG_NUMA have no /sys/devices/system/node.  The thread
+# affinity code then failed reading node0/cpulist, which aborted HIP runtime
+# init ("no ROCm-capable device").  With the patch, node 0 = all online CPUs.
+patch -p1 < no-numa-sysfs.patch
+
 # No LLVM and no ROCm SDK at build time: libamdf talks to amdgpu/KFD directly
 # and ships its own DRM/KFD protocol headers, so nothing from the rocm-* or
 # vulkan packages is needed.  The amdgpu/KFD provider is the CMake default
 # (AMDF_LINUX_GPU_PROVIDER=kfd is a Bazel-only knob with no CMake effect), and
-# WSL's dxg provider does not apply here.  The loom/python runtime bindings do
-# want Python >= 3.12, which this repo's python provides.
+# WSL's dxg provider does not apply here.
+#
+# Only the HIP side is built: libhrx (with libamdhip64.so.7, the HIP drop-in
+# that Avalon preloads), libamdf and the hrx-info/amdf-info dumps.  libhrx
+# does not depend on Loom, so LOOM_BUILD=OFF drops the Loom compiler, runtime
+# and loom-serve/loom-run/loom-compile/loom-benchmark (and libloomc).  The
+# top-level CMakeLists.txt still adds build_tools/serve_web unconditionally,
+# and its pack step (an ALL target) runs `corepack pnpm install` for the
+# loom-serve web dashboard, which needs node/pnpm.  So instead of building
+# "all", only the needed targets are built and only the HrxPublicDist and
+# AMDF install components are installed.  The LOOM_* target flags are kept
+# for when Loom is turned back on; they do nothing with LOOM_BUILD=OFF.
 #
 # IREE_BUILD_TESTS=OFF: without it the build asks for
 #   loom::target::emit::native::x86::test::reference_callable (missing target)
-# IREE_ENABLE_WERROR_FLAG=OFF: gcc -Werror=array-bounds at
-#   loom/src/loom/format/bytecode/writer/encoder.c:97
+#   and turns on the libhrx CTS.
+# IREE_ENABLE_WERROR_FLAG=OFF: gcc -Werror=array-bounds (seen in
+#   loom/src/loom/format/bytecode/writer/encoder.c:97 and the async runtime)
 # CMAKE_INSTALL_LIBDIR=lib: GNUInstallDirs otherwise picks lib64.
 cmake -B build -G Ninja \
 	-DCMAKE_BUILD_TYPE=Release \
+	-DLOOM_BUILD=OFF \
+	-DLIBHRX_BUILD=ON \
+	-DLIBHRX_BUILD_HIP_BINDING=ON \
 	-DAMDF_BUILD=ON \
 	-DAMDF_FAMILY_RDNA=ON \
 	-DAMDF_FAMILY_CDNA=OFF \
@@ -37,24 +61,25 @@ cmake -B build -G Ninja \
 	-DCMAKE_INSTALL_PREFIX=/usr \
 	-DCMAKE_INSTALL_LIBDIR=lib
 
-cmake --build build
-cmake --install build
+cmake --build build --target \
+	libhrx_src_binding_hip_amdhip64 \
+	hrx \
+	amdf \
+	hrx-info \
+	amdf-info
 
-# bin/ installs 202MB, ~136MB of it developer-only tooling: the iree-* replay
-# and profiling tools, the vm-as/vm-dis pair, and the loom-* unit-test drivers
-# (loom-test, loom-check, loom-opt, loom-format, loom-link,
-# loom-corpus-compile-xfails).  Kept: the serving and single-kernel execution
-# paths, the compiler, the benchmark driver used to measure on-target
-# performance, and the two device-info dumps.  KISS_LOOM_KEEP_ALL=1 keeps all.
-if [ "$KISS_LOOM_KEEP_ALL" != 1 ]; then
-	cd "$1/usr/bin"
-	for f in *; do
-		case "$f" in
-			loom-serve|loom-run|loom-compile|loom-benchmark|hrx-info|amdf-info) ;;
-			*) rm -f "$f" ;;
-		esac
-	done
-fi
+for c in HrxPublicDist AMDF; do
+	cmake --install build --component "$c"
+done
 
 # Downstream static linking is not a use case for an app package.
 rm -f "$1"/usr/lib/*.a
+
+# libamdhip64.so.7 is HRX's drop-in for ROCm's HIP runtime. In /usr/lib it
+# would come before /usr/lib/rocm/lib in musl's search path and replace ROCm's
+# runtime for every HIP program without its own RPATH to ROCm (torchaudio and
+# torchvision did). It goes to /usr/lib/hrx instead, where only the programs
+# that ask for it get it (LD_PRELOAD, as the avalon-* launchers of
+# ai/llama.cpp-avalon do). It needs nothing from the other HRX libraries.
+mkdir -p "$1/usr/lib/hrx"
+mv "$1"/usr/lib/libamdhip64.so* "$1/usr/lib/hrx/"

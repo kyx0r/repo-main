@@ -1,1 +1,2 @@
-https://github.com/ROCm/hrx-system/archive/refs/tags/v0.3.0.tar.gz
+git+https://github.com/freriadoc/hrx-system.git#ad6f6d13a202d7d029a4ebfb3354426837bd5615
+no-numa-sysfs.patch
