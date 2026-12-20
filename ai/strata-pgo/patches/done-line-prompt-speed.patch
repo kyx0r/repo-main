@@ -1,9 +1,9 @@
 --- a/terminal/serve/server.py
 +++ b/terminal/serve/server.py
-@@ -6127,7 +6127,12 @@
-                             if hit_msg and pcie_share:
-                                 hit_msg += f" (+{pcie_share*100:.1f}% of the routed experts over PCIe)"
-                             rate_txt = f"{rate:.1f} tok/s" if rate is not None else "no speed"
+@@ -7260,7 +7260,12 @@
+                             # way to tell a client that hung up from a request the server ended
+                             why = getattr(cancel, "_strata_cancel_why", None) if cancel.is_set() else None
+                             why_msg = f": {why}" if why else ""
 -                            print(f"[strata] done: {n} tokens in {el:.0f} s ({rate_txt}) "
 +                            # the prompt's reading speed beside the answer's (the engine log has the same numbers in
 +                            # its "strata serve: prompt" line): only the tokens read, a cached prefix is not counted
@@ -11,6 +11,6 @@
 +                            pp_txt = (f"; prompt {timings['prompt_n']:,} tokens read at {pp:,.1f} tok/s"
 +                                      + (f", {timings['cache_n']:,} cached" if timings.get("cache_n") else "")) if pp else ""
 +                            print(f"[strata] done: {n} tokens in {el:.0f} s ({rate_txt}{pp_txt}) "
-                                   f"({finish}, cancel={cancel.is_set()}){hit_msg}", flush=True)
+                                   f"({finish}, cancel={cancel.is_set()}{why_msg}){hit_msg} "
+                                   f"[request {request_id}, {time.strftime('%Y-%m-%d %H:%M:%S')}]", flush=True)
                              if finish == "length" and parser.state in ("reasoning", "rcall"):   # #530
-                                 print("[strata] the reply reached max tokens while still thinking, so it has no "
