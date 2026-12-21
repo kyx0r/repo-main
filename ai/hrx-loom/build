@@ -2,10 +2,15 @@
 
 export DESTDIR="$1"
 
-# Source: freriadoc/hrx-system branch avalon-1213, Avalon's HRX build: v0.3.0
+# Source: freriadoc/hrx-system branch avalon-1219, Avalon's HRX build: v0.3.0
 # plus later upstream commits plus SDMA transfer streams
-# (hipHRXStreamCreateTransfer, used by Avalon's ggml-cuda for prompt copies), a
-# settable GPU queue count and one GPU queue by default.
+# (hipHRXStreamCreateTransfer, used by Avalon's ggml-cuda for prompt copies,
+# on their own SDMA queue outside the compute queue pool, ROCm/hrx-system#3698).
+# avalon-1219 also carries upstream's per-device queue policy
+# (ROCm/hrx-system#3778: one provisioned compute queue, four live maximum)
+# and the KFD hang fixes (#3839). The avalon-1213 build provisioned one queue
+# but acquired one per priority stream without a cap, so Avalon reached nine
+# compute queues and gfx1100 reported busy while idle.
 
 # This box is 2x RX 7900 XTX = Navi 31 = gfx1100 (RDNA3), which Loom lists as
 # "Correctness Broad / Performance Tuned".  Selectors are ';' separated (see
