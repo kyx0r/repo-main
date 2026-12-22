@@ -1,0 +1,26 @@
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -19481,6 +19481,23 @@
+     if (vkev->has_event) {
+         // Move existing event into submitted
+         vkev->events_submitted.push_back(vkev->event);
++
++        // Events that are recorded and waited on but never synchronized would pile up here,
++        // so recycle the ones that are done. Each record signals the next semaphore value, so
++        // the last submitted event has the current value and the ones before it count down.
++        // As in event_synchronize, an event is reusable once a later record has completed.
++        if (vkev->events_free.empty()) {
++            const uint64_t completed = ctx->device->device.getSemaphoreCounterValue(vkev->tl_semaphore.s);
++            const uint64_t n_keep    = vkev->tl_semaphore.value - completed + 1;
++            if (n_keep < vkev->events_submitted.size()) {
++                const auto end = vkev->events_submitted.end() - n_keep;
++                for (auto it = vkev->events_submitted.begin(); it != end; ++it) {
++                    ctx->device->device.resetEvent(*it);
++                    vkev->events_free.push_back(*it);
++                }
++                vkev->events_submitted.erase(vkev->events_submitted.begin(), end);
++            }
++        }
+     }
+ 
+     // Grab the next event and record it, create one if necessary

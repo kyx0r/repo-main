@@ -2,6 +2,11 @@
 
 export DESTDIR="$1"
 
+# The Vulkan backend never reused events that are recorded and waited on but not
+# synchronized (speculative decoding does that): each one leaked a mapping until
+# vm.max_map_count was reached and every request failed with std::bad_alloc.
+patch -p1 < vulkan-event-leak.patch
+
 # kiss's ROCm lives in $KISS_ROCM_PREFIX, not in the upstream default /opt/rocm.
 prefix=${KISS_ROCM_PREFIX:-/usr/lib/rocm}
 
