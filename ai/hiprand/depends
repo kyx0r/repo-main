@@ -1,6 +1,0 @@
-cmake make
-rocm-cmake make
-rocm-hip
-rocm-llvm
-rocrand
-samurai make
