@@ -56,7 +56,7 @@ esac
 sdprefix=/usr/lib/stable-diffusion.cpp
 common_flags="
 	-DCMAKE_BUILD_TYPE=Release
-	-DCMAKE_INSTALL_PREFIX="$sdprefix"
+	-DCMAKE_INSTALL_PREFIX=$sdprefix
 	-DCMAKE_INSTALL_LIBDIR=lib
 	-DSD_BUILD_EXAMPLES=ON
 	-DSD_SERVER_BUILD_FRONTEND=OFF
