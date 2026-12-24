@@ -1,0 +1,107 @@
+#!/bin/sh -e
+
+export DESTDIR="$1"
+
+# kiss fetches git+ sources as a shallow clone and never initialises
+# submodules, but upstream builds against its patched ggml/ and the bundled
+# libwebp and libwebm sources. Only those three are pulled in here: cutlass is
+# CUDA-only and examples/server/frontend needs pnpm, which is not packaged
+# (sd-server is built without its web UI, see SD_SERVER_BUILD_FRONTEND below).
+git submodule update --init --recursive ggml thirdparty/libwebp thirdparty/libwebm
+
+# The shallow clone carries no tags, and the version compiled into sd-cli,
+# sd-server and the installed cmake config comes from `git describe --tags`.
+# Fetch the release tag this source is pinned to so they report a real one.
+git fetch -q --depth=1 origin \
+	refs/tags/master-1305-c023fca:refs/tags/master-1305-c023fca || :
+
+# kiss's ROCm lives in $KISS_ROCM_PREFIX, not in the upstream default /opt/rocm.
+prefix=${KISS_ROCM_PREFIX:-/usr/lib/rocm}
+
+hipcc=$prefix/bin/hipcc
+hipblas_config=$prefix/lib/cmake/hipblas/hipblas-config.cmake
+
+# Vulkan needs nothing but a Vulkan driver and the packages in depends, while
+# the HIP backend needs the rocm packages, which are not in depends (this
+# recipe also serves Vulkan only hosts): kiss I(hipblas rocm-hip) pulls in
+# everything required. KISS_HIP=1 forces HIP, KISS_HIP=0 forces Vulkan and
+# anything else picks HIP when $prefix holds a usable ROCm install.
+case "$KISS_HIP" in
+	1)
+		if ! [ -x "$hipcc" ] || ! [ -f "$hipblas_config" ]; then
+			echo "KISS_HIP=1 but $prefix has no hipcc/hipblas." >&2
+			echo "Install them first: kiss I(hipblas rocm-hip)" >&2
+			exit 1
+		fi
+
+		hip=1
+	;;
+	0)
+		hip=0
+	;;
+	*)
+		hip=0
+		if [ -x "$hipcc" ] && [ -f "$hipblas_config" ]; then
+			hip=1
+		fi
+	;;
+esac
+
+# The web UI of sd-server is a pnpm/vite project that is not packaged, so the
+# server is built without the embedded frontend (HAVE_INDEX_HTML stays off).
+# Upstream installs its bundled, patched ggml (headers, static libs,
+# cmake config) alongside libstable-diffusion, and that ggml collides
+# with the one ai/llama.cpp installs into /usr. Keep the whole tree in a
+# private prefix and expose only the two executables in /usr/bin.
+sdprefix=/usr/lib/stable-diffusion.cpp
+common_flags="
+	-DCMAKE_BUILD_TYPE=Release
+	-DCMAKE_INSTALL_PREFIX="$sdprefix"
+	-DCMAKE_INSTALL_LIBDIR=lib
+	-DSD_BUILD_EXAMPLES=ON
+	-DSD_SERVER_BUILD_FRONTEND=OFF
+	-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON"
+
+if [ "$hip" = 1 ]; then
+	echo "ROCm/HIP detected in $prefix, building stable-diffusion.cpp with the HIP backend"
+
+	# hipcc and hipconfig do not find ROCm's own clang on their own.
+	export ROCM_PATH="$prefix" HIP_PATH="$prefix" HIP_PLATFORM=amd
+	export HIP_CLANG_PATH="$prefix"/llvm/bin
+	export PATH="$prefix"/llvm/bin:"$prefix"/bin:"$PATH"
+
+	arch=${KISS_ROCM_ARCHS:-gfx1100}
+
+	# shellcheck disable=2086
+	cmake -B build $common_flags \
+		-DSD_HIPBLAS=ON \
+		-DCMAKE_PREFIX_PATH="$prefix;$prefix/llvm" \
+		-DCMAKE_HIP_COMPILER="$prefix/llvm/bin/clang++" \
+		-DCMAKE_HIP_ARCHITECTURES="$arch" \
+		-DCMAKE_INSTALL_RPATH="$sdprefix/lib;$prefix/lib;$prefix/llvm/lib"
+else
+	if [ "$KISS_HIP" = 0 ]; then
+		echo "KISS_HIP=0, building stable-diffusion.cpp with the Vulkan backend"
+	else
+		echo "No usable ROCm/HIP install in $prefix, building stable-diffusion.cpp with the Vulkan backend"
+	fi
+
+	# shellcheck disable=2086
+	cmake -B build $common_flags \
+		-DSD_VULKAN=ON \
+		-DCMAKE_INSTALL_RPATH="$sdprefix/lib"
+fi
+
+cmake --build build
+cmake --install build
+
+# Expose only the executables in /usr/bin; the library, headers and the
+# bundled ggml stay under $sdprefix.
+mkdir -p "$1/usr/bin"
+
+for bin in "$1$sdprefix/bin/"*; do
+	[ -f "$bin" ] || continue
+	mv -f "$bin" "$1/usr/bin/${bin##*/}"
+done
+
+rmdir "$1$sdprefix/bin" 2>/dev/null || :

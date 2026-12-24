@@ -1,0 +1,6 @@
+cmake
+git
+shaderc
+spirv-headers
+vulkan-headers
+vulkan-loader
