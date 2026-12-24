@@ -1,6 +1,6 @@
 --- a/engine/src/inkling2/ink_serve.h
 +++ b/engine/src/inkling2/ink_serve.h
-@@ -226,8 +226,11 @@
+@@ -262,8 +262,11 @@
  inline bool detect_repetition_loop(const std::vector<int32_t>& gen_ids) noexcept {
      const size_t n = gen_ids.size();
      if (n < 96) return false;
@@ -16,10 +16,10 @@
          for (size_t k = 0; k < period * (need_reps - 1); ++k) {
 --- a/terminal/serve/server.py
 +++ b/terminal/serve/server.py
-@@ -5898,6 +5898,12 @@
+@@ -8230,6 +8230,12 @@
                              segment_done = getattr(self.engine, "last", None)
                              if segment_done is not None and segment_done is not segment_before:
-                                 segments.append(dict(segment_done))
+                                 segments.append(dict(segment_done, pass_n=pass_n))   # #7430: which pass of this request it is
 +                                # the engine ended the pass itself (its repetition-loop guard sends DONE "stop"
 +                                # with no stop token): report "stop", not the "length" this loop starts with
 +                                if (finish == "length" and not (wrap or opens or nonfinite) and not cancel.is_set()
