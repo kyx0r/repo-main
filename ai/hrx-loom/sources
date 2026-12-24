@@ -1,2 +1,2 @@
-git+https://github.com/freriadoc/hrx-system.git#17936959f33b026ac64e03938e60b19dfd319ad4
+git+https://github.com/freriadoc/hrx-system.git#17e1413de61704dd6dbd28750508df2c3fcedf13
 no-numa-sysfs.patch
