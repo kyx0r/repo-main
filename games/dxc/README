@@ -1,0 +1,11 @@
+dxc - Microsoft's DirectX Shader Compiler, built against musl
+
+This is a musl build of upstream DXC (v1.9.2609). It ships a single file,
+/usr/lib/libdxcompiler.so, which is the shared library FA-Remaster/scfa-re
+dlopen()s to translate HLSL to DXIL at run time. Point SCFA_DXC_DIR at the
+directory holding it (the scfa-re musl launcher defaults to /usr/lib).
+
+Upstream publishes no source tarball, only prebuilt glibc binaries, so the
+source is fetched from Git and pinned to the v1.9.2609 tag. Only the
+'dxcompiler' CMake target is built and installed; the dxc/dxil command line
+tools are not part of this package.

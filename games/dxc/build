@@ -1,0 +1,38 @@
+#!/bin/sh -e
+
+# musl build of Microsoft's DirectX Shader Compiler (DXC).
+#
+# FA-Remaster/scfa-re dlopens libdxcompiler.so to translate HLSL to DXIL at
+# run time, so the installed library is the whole point of this package.
+# Upstream publishes no source tarball, only prebuilt glibc binaries, which
+# is why the source is fetched from Git (see 'sources').
+
+# kiss' Git source support does not initialise submodules, and DXC needs
+# three of them at configure time: DirectX-Headers is mandatory on *nix, and
+# SPIRV-Headers/SPIRV-Tools come in via ENABLE_SPIRV_CODEGEN=ON, which
+# cmake/caches/PredefinedParams.cmake sets.  external/googletest is named in
+# .gitmodules but carries no gitlink at this tag and is only used by the test
+# targets, so it is deliberately left alone.
+git submodule update --init --depth 1 \
+    external/DirectX-Headers \
+    external/SPIRV-Headers \
+    external/SPIRV-Tools
+
+# CLANG_FORMAT_EXE is emptied so the generated-header check that shells out to
+# clang-format is skipped; that tool is not part of a build environment.
+cmake -B build \
+    -G Ninja \
+    -C cmake/caches/PredefinedParams.cmake \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/usr \
+    -DCMAKE_C_FLAGS_RELEASE="${CFLAGS:--O2} -DNDEBUG" \
+    -DCMAKE_CXX_FLAGS_RELEASE="${CXXFLAGS:-${CFLAGS:--O2}} -DNDEBUG" \
+    -DCLANG_FORMAT_EXE=
+
+# Only the dxcompiler target is wanted: it is what produces libdxcompiler.so.
+# Building 'all' would additionally drag in dxc, dxil and the Clang tool tree.
+cmake --build build --target dxcompiler
+
+# Install just the library.  'cmake --install' would dump the whole LLVM
+# include and tool layout into the package.
+install -Dm755 build/lib/libdxcompiler.so "$1/usr/lib/libdxcompiler.so"
