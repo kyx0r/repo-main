@@ -1,1 +1,2 @@
 git+https://github.com/freriadoc/Avalon.git#3631753620515b0a16bb3315cdfb01e8d05409bb
+patches/musl-moe-stack.patch

@@ -1,0 +1,61 @@
+The hosted MoE server thread overflows musl's 128 KiB default thread stack:
+moe_hosted_serve_one (33 KiB frame) calls moe_hosted_plan (104 KiB frame).
+Keep their per-row arrays on the heap, one set per thread.
+
+diff --git a/ggml/src/ggml-cuda/moe-cache.cu b/ggml/src/ggml-cuda/moe-cache.cu
+index 192cabf..e0a7389 100644
+--- a/ggml/src/ggml-cuda/moe-cache.cu
++++ b/ggml/src/ggml-cuda/moe-cache.cu
+@@ -8347,6 +8347,21 @@ static void moe_cache_restore(void * opaque, void * backend) {
+ // moe_hosted_tokens_max tokens (a context sharing the session, the MTP draft, may use fewer experts per token): the
+ // activations' buffers are sized for them
+ static constexpr int moe_hosted_rows_max = 8192;
++
++// The per-row work arrays of moe_hosted_plan and moe_hosted_tail_skip, ~140 KiB together: on the heap, one set per
++// thread. The hosted layers are served by std::threads, whose default stack is only 128 KiB with musl
++struct moe_hosted_scratch {
++    int     slots[moe_hosted_rows_max];
++    int     remote[moe_hosted_rows_max];
++    int     remote_slot[moe_hosted_rows_max];
++    bool    remote_run[moe_hosted_rows_max];
++    int32_t skip[moe_hosted_rows_max];
++};
++
++static moe_hosted_scratch & moe_hosted_scratch_get() {
++    static thread_local std::unique_ptr<moe_hosted_scratch> scratch(new moe_hosted_scratch);
++    return *scratch;
++}
+ static constexpr int moe_hosted_tokens_max = 1024;
+ static int moe_hosted_max_rows() {
+     static const int n = [] {
+@@ -10379,7 +10394,7 @@ static int moe_hosted_plan(moe_hosted_state & st, moe_hosted_layer & layer, cons
+                 n_direct = (int) d->second.size();
+             }
+         }
+-        int slots[moe_hosted_rows_max];
++        int * const slots = moe_hosted_scratch_get().slots;
+         for (int row = 0; row < rows; row++) {
+             out[row] = out[rows + row] = out[2 * rows + row] = 0;
+             slots[row] = -1;
+@@ -10465,9 +10480,9 @@ static int moe_hosted_plan(moe_hosted_state & st, moe_hosted_layer & layer, cons
+         }
+         // EXPERT SPLIT: the rows not resident here, looked up in the other cards' caches
+         const bool split = moe_cache_expert_split() && session.devices.size() > 1;
+-        int remote[moe_hosted_rows_max];
+-        int remote_slot[moe_hosted_rows_max];
+-        bool remote_run[moe_hosted_rows_max];   // computed by that card (its chain is queued), not by the CPU
++        int * const remote = moe_hosted_scratch_get().remote;
++        int * const remote_slot = moe_hosted_scratch_get().remote_slot;
++        bool * const remote_run = moe_hosted_scratch_get().remote_run;   // computed by that card (its chain is queued), not by the CPU
+         if (split && layer.h_src) {
+             memset(layer.h_src, 0, rows);
+             memset(layer.h_plank, 0, (size_t) MOE_SPLIT_MAX_CARDS * 3 * rows * sizeof(uint64_t));
+@@ -11434,7 +11449,7 @@ static int moe_hosted_tail_skip(moe_hosted_state & st, moe_hosted_layer & layer,
+     const int32_t * ids = layer.h_ids;
+     const int n_used = layer.n_used;
+     // the missed experts (once each, by their first CPU row) routed only at rank R or lower
+-    int32_t skip[moe_hosted_rows_max];
++    int32_t * const skip = moe_hosted_scratch_get().skip;
+     int n_skip = 0;
+     for (int j = 0; j < n_cpu; j++) {
+         const int32_t e = ids[cpu_rows[j]];

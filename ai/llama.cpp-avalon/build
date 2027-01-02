@@ -2,7 +2,7 @@
 
 export DESTDIR="$1"
 
-# Local patches, if any (none at the moment), applied in name order.
+# Local patches, applied in name order.
 for p in *.patch; do
 	[ -f "$p" ] || continue
 	patch -p1 < "$p"
